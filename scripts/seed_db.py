@@ -2,7 +2,8 @@
 """Stage 8 — load the processed artifacts into PostgreSQL (Neon dev).
 
 Reads ``data/processed/`` (07_merged.jsonl, properties.jsonl,
-compound_registry.json, market_stats.json) and writes:
+compound_registry.json, market_stats.json, and — when present —
+embeddings.jsonl from Stage 9) and writes:
 
 * ``locations``         — get-or-create on (governorate, city, compound);
 * ``scraped_listings``  — upsert on (platform, source_id); ``content_hash``
@@ -10,6 +11,10 @@ compound_registry.json, market_stats.json) and writes:
 * ``financials``        — upsert on listing_id (1:1);
 * ``properties``        — rebuilt each run (deterministic grouping), then
                           listings are relinked via ``property_id``;
+                          ``embedding`` is attached by matching the Stage 9
+                          artifact's ``property_id`` correlation key (the
+                          DB row id differs across re-seeds, the pipeline
+                          id is stable);
 * ``market_stats``      — upsert on (location_id, property_type, stat_month).
 
 Idempotency contract: running twice leaves the same logical state —
@@ -51,6 +56,36 @@ def _load_json(path: Path) -> Any:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _load_embeddings(path: Path) -> dict[int, list[float]]:
+    """Read Stage 9's embeddings.jsonl into ``{property_id: vector}``.
+
+    The artifact is optional: seeding works before the embedding tier
+    has ever run (empty dict), and a partial artifact (the backfill was
+    interrupted at the daily quota) seeds exactly what was embedded —
+    ``property_id`` is the correlation key, so the same vectors attach
+    to the same logical properties on every re-seed regardless of the
+    database row ids a fresh rebuild assigns.
+    """
+    if not path.exists():
+        return {}
+    vectors: dict[int, list[float]] = {}
+    with path.open(encoding="utf-8") as handle:
+        for line_no, line in enumerate(handle, start=1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise ValueError(
+                    f"malformed JSON on line {line_no} of {path}: {error}"
+                ) from error
+            property_id = record.get("property_id")
+            embedding = record.get("embedding")
+            if isinstance(property_id, int) and isinstance(embedding, list):
+                vectors[property_id] = [float(value) for value in embedding]
+    return vectors
+
+
 def _polygon_wkt(polygon: dict[str, Any] | None) -> str | None:
     """GeoJSON Polygon → WKT POLYGON (exterior ring only)."""
     if not polygon or polygon.get("type") != "Polygon":
@@ -76,6 +111,7 @@ def build_seed_plan(processed: Path) -> dict[str, Any]:
     properties = _load_jsonl(processed / "properties.jsonl")
     registry = _load_json(processed / "compound_registry.json")
     market_stats = _load_json(processed / "market_stats.json")
+    embeddings = _load_embeddings(processed / "embeddings.jsonl")
 
     # City display names: most common raw city per canonical key.
     city_display: dict[str, str] = {}
@@ -137,6 +173,7 @@ def build_seed_plan(processed: Path) -> dict[str, Any]:
         "locations": locations,
         "market_stats": market_stats,
         "city_display": city_display,
+        "embeddings": embeddings,
     }
 
 
@@ -266,12 +303,16 @@ async def seed(plan: dict[str, Any], database_url: str) -> None:
             await session.execute(delete(Property))
 
             property_row_ids: dict[int, int] = {}
+            missing_embeddings = 0
             for draft in plan["properties"]:
                 location_entry = _location_entry_for_draft(plan, draft)
                 location_key = (
                     f"{location_entry['governorate']}|{location_entry['city']}|"
                     f"{location_entry['compound']}"
                 )
+                embedding = plan["embeddings"].get(draft["property_id"])
+                if embedding is None:
+                    missing_embeddings += 1
                 prop = Property(
                     property_type=draft["property_type"],
                     size_m2=_dec(draft.get("size_m2")),
@@ -300,23 +341,32 @@ async def seed(plan: dict[str, Any], database_url: str) -> None:
                     floor_plan_urls=draft.get("floor_plan_urls") or [],
                     master_plan_url=draft.get("master_plan_url"),
                     price_egp=_dec(draft.get("price_egp")),
+                    embedding=embedding,
                 )
                 session.add(prop)
                 await session.flush()
                 property_row_ids[draft["property_id"]] = prop.id
+            if missing_embeddings:
+                print(
+                    f"note: {missing_embeddings} properties seeded without embeddings "
+                    "(run `python -m src.etl.embedder` to backfill; re-seed after)"
+                )
 
             # --- relink listings to their properties (executemany) --------------
+            # ORM Bulk UPDATE by Primary Key: the DB ids come from
+            # db_listing_ids above, so no custom WHERE is needed (a WHERE +
+            # executemany list would route to SQLAlchemy's "bulk" strategy,
+            # which forbids session sync, and without the WHERE it requires
+            # the PK in every param dict anyway).
             await session.execute(
                 update(ScrapedListing)
-                .where(
-                    ScrapedListing.platform == bindparam("plat"),
-                    ScrapedListing.source_id == bindparam("sid"),
-                )
-                .values(property_id=bindparam("pid")),
+                .values(property_id=bindparam("pid"))
+                .execution_options(synchronize_session=False),
                 [
                     {
-                        "plat": listing["platform"],
-                        "sid": listing["source_id"],
+                        "id": db_listing_ids[
+                            (listing["platform"], listing["source_id"])
+                        ],
                         "pid": property_row_ids[listing["property_id"]],
                     }
                     for listing in plan["listings"]
@@ -359,25 +409,52 @@ async def seed(plan: dict[str, Any], database_url: str) -> None:
                 )
 
             # --- market_stats upsert --------------------------------------------
-            stat_values = []
+            # Same (location_id, property_type, stat_month) slice may arrive
+            # more than once when the artifact grouped by raw display
+            # spelling ("Palm Hills" vs "Palm Hills Compound") — Postgres
+            # rejects an upsert batch that touches one row twice
+            # (CardinalityViolation). Merge duplicates into one row with
+            # listing_count-weighted min/avg/max/size before upserting.
+            merged_stats: dict[tuple[int, str, Any], dict[str, Any]] = {}
             for stat in plan["market_stats"]:
                 location_entry = _location_entry_for_stat(plan, stat)
                 location_key = (
                     f"{location_entry['governorate']}|{location_entry['city']}|"
                     f"{location_entry['compound']}"
                 )
-                stat_values.append(
-                    {
-                        "location_id": location_rows[location_key],
-                        "property_type": stat["property_type"],
-                        "stat_month": stat["stat_month"],
-                        "avg_price_per_m2": _dec(stat["avg_price_per_m2"]),
-                        "min_price_per_m2": _dec(stat["min_price_per_m2"]),
-                        "max_price_per_m2": _dec(stat["max_price_per_m2"]),
-                        "avg_size_m2": _dec(stat["avg_size_m2"]),
-                        "listing_count": stat["listing_count"],
-                    }
+                slice_key = (
+                    location_rows[location_key],
+                    stat["property_type"],
+                    _date(stat["stat_month"]),
                 )
+                row = {
+                    "location_id": location_rows[location_key],
+                    "property_type": stat["property_type"],
+                    "stat_month": _date(stat["stat_month"]),
+                    "avg_price_per_m2": _dec(stat["avg_price_per_m2"]),
+                    "min_price_per_m2": _dec(stat["min_price_per_m2"]),
+                    "max_price_per_m2": _dec(stat["max_price_per_m2"]),
+                    "avg_size_m2": _dec(stat["avg_size_m2"]),
+                    "listing_count": stat["listing_count"],
+                }
+                prior = merged_stats.get(slice_key)
+                if prior is None:
+                    merged_stats[slice_key] = row
+                    continue
+                n_a, n_b = prior["listing_count"], row["listing_count"]
+                total = n_a + n_b
+                prior["min_price_per_m2"] = min(
+                    prior["min_price_per_m2"], row["min_price_per_m2"]
+                )
+                prior["max_price_per_m2"] = max(
+                    prior["max_price_per_m2"], row["max_price_per_m2"]
+                )
+                for field in ("avg_price_per_m2", "avg_size_m2"):
+                    a, b = prior[field], row[field]
+                    if a is not None and b is not None and total:
+                        prior[field] = (a * n_a + b * n_b) / total
+                prior["listing_count"] = total
+            stat_values = list(merged_stats.values())
             for start in range(0, len(stat_values), chunk):
                 batch = stat_values[start : start + chunk]
                 stmt = pg_insert(MarketStat).values(batch)
@@ -404,6 +481,17 @@ def _iso(value: str | None) -> Any:
     from datetime import datetime
 
     return datetime.fromisoformat(str(value))
+
+
+def _date(value: str | None) -> Any:
+    """``stat_month`` arrives as an ISO date string in market_stats.json;
+    asyncpg's date codec needs a real ``date`` (``.toordinal`` is called
+    on the bind), not a ``str``."""
+    if not value:
+        return None
+    from datetime import date
+
+    return date.fromisoformat(str(value)[:10])
 
 
 def _dec(value: Any) -> Decimal | None:
@@ -450,7 +538,8 @@ def main() -> int:
     print(
         f"seed plan: {len(plan['locations'])} locations, "
         f"{len(plan['listings'])} listings, {len(plan['properties'])} properties, "
-        f"{len(plan['market_stats'])} market_stat rows"
+        f"{len(plan['market_stats'])} market_stat rows, "
+        f"{len(plan['embeddings'])} embeddings"
     )
     if args.dry_run:
         print("dry-run: database not touched")
