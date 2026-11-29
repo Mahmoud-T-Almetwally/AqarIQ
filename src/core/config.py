@@ -251,6 +251,16 @@ class Settings(BaseSettings):
     etl_groq_daily_token_budget: int = 180_000  # buffer under Groq 200K TPD (per model)
     etl_embedding_batch_size: int = 20
     etl_max_image_urls: int = 6
+    # Free-tier embedding quotas (AI Studio limits card, Nov 2026): the
+    # pipeline paces itself against these, with the 900-request day budget
+    # leaving 100 RPD of headroom for the chat chain's embedding needs.
+    etl_embedding_rpm_limit: int = 100
+    etl_embedding_tpm_limit: int = 30_000
+    etl_embedding_rpd_limit: int = 1_000
+    etl_embedding_daily_request_budget: int = 900  # buffer under the 1K RPD cap
+    # Native Generative Language REST root (batchEmbedContents lives there,
+    # not on the OpenAI-compatible surface the chat chain uses).
+    gemini_native_base_url: str = "https://generativelanguage.googleapis.com/v1beta"
 
     # ------------------------------------------------------------------
     # Chat file attachments (strictly bounded, stored compressed in lake)
