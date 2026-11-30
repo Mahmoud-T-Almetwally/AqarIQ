@@ -31,9 +31,17 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
+from src.api.internal import router as internal_router
+from src.api.router import api_router
 from src.core.config import Settings, get_settings
-from src.core.logging import get_logger, setup_logging
+from src.core.exceptions import register_exception_handlers
+from src.core.logging import (
+    RequestContextMiddleware,
+    get_logger,
+    setup_logging,
+)
 from src.db.session import (
     create_db_engine,
     create_session_factory,
@@ -142,8 +150,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.settings = settings
 
-    # The versioned API routers (src/api/router.py: chat, properties,
-    # stats, internal — §5, §7) mount here as the next phases land.
+    # ── Middleware (order = outside-in) ──────────────────────────────────
+    # CORS outermost so browser preflights never see an un-CORS-ed error
+    # response; request-id context next, so access logs and the error
+    # envelope share the correlation id.
+    if settings.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.cors_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_headers=["Content-Type", "Authorization", "X-Request-ID",
+                           "X-Internal-Secret"],
+            expose_headers=["X-Request-ID"],
+            max_age=600,
+        )
+    app.add_middleware(RequestContextMiddleware)
+
+    # ── Errors: the uniform envelope (§5) ───────────────────────────────
+    register_exception_handlers(app, debug=settings.debug_enabled)
+
+    # ── Routers ──────────────────────────────────────────────────────────
+    # The versioned public API (§5) and the shared-secret internal
+    # surface (unlisted from the OpenAPI schema by its router flag).
+    app.include_router(api_router, prefix=settings.api_v1_prefix)
+    app.include_router(internal_router)
 
     @app.get("/health")
     async def health() -> dict[str, str]:

@@ -95,6 +95,10 @@ class Settings(BaseSettings):
     redis_key_prefix: str = "rea"
     # Exact-match response cache TTL (Project-Description §5).
     response_cache_ttl_seconds: int = 3600
+    # Version component of every cache key: bump after a re-seed to
+    # invalidate all cached responses without a flush (old entries expire
+    # on their own TTL). See /internal/cache/clear for an explicit flush.
+    cache_version: str = "v1"
 
     # ------------------------------------------------------------------
     # RabbitMQ (CloudAMQP)
