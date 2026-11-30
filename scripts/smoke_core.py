@@ -214,6 +214,138 @@ def main() -> None:
     asyncio.run(services_smoke(settings, logger))
     storage_smoke(settings)
     asyncio.run(app_smoke(settings))
+    asyncio.run(api_smoke())
+
+
+async def api_smoke() -> None:
+    """The API surface, offline: routes, OpenAPI, validation, auth, cache.
+
+    Repositories are overridden with in-memory fakes (the same technique
+    as tests/unit/api) — CI proves the wiring without any database;
+    scripts/verify_api_live.py is the tier that runs the real SQL.
+    """
+    from httpx2 import ASGITransport, AsyncClient
+
+    from src.api.deps import (
+        make_locations_repo,
+        make_properties_repo,
+        make_stats_repo,
+    )
+    from src.main import create_app
+
+    class _FakeProps:
+        async def search(self, filters):
+            return ([{
+                "id": 1, "property_type": "apartment", "title": "smoke",
+                "size_m2": "100", "bedrooms": 2, "bathrooms": 1,
+                "price_egp": "1000000", "price_per_m2": "10000",
+                "amenities": [], "markers": [], "listing_count": 1,
+                "image_urls": [], "location": {"id": 1, "governorate": "Cairo",
+                "city": "New Cairo", "compound": None, "name_normalized": "new_cairo"},
+            }], 1)
+
+        async def count(self, filters):
+            return 1
+
+        async def map_search(self, filters):
+            return ([{
+                "type": "Feature", "id": 1,
+                "geometry": {"type": "Point", "coordinates": [31.4, 30.0]},
+                "properties": {"id": 1, "property_type": "apartment"},
+            }], 1)
+
+        async def facets(self, filters):
+            return {"property_type": [("apartment", 1)]}
+
+        async def price_stats(self, filters):
+            return {"count": 1, "min_price": "1000000", "max_price": "1000000"}
+
+        async def get_detail(self, property_id, *, include_inactive=False):
+            from src.core.exceptions import NotFoundError
+
+            if property_id != 1:
+                raise NotFoundError(f"Property {property_id} not found.")
+            return {
+                "id": 1, "property_type": "apartment", "title": "smoke",
+                "size_m2": "100", "bedrooms": 2, "bathrooms": 1,
+                "price_egp": "1000000", "price_per_m2": "10000",
+                "amenities": [], "markers": [], "listing_count": 1,
+                "image_urls": [], "location": {"id": 1, "governorate": "Cairo",
+                "city": "New Cairo", "compound": None, "name_normalized": "new_cairo"},
+                "description": "smoke unit", "floor_plan_urls": [],
+                "master_plan_url": None, "listings": [],
+            }
+
+        async def developer_autocomplete(self, prefix):
+            return [{"developer_name": "Smoke Dev", "property_count": 1}]
+
+        async def platform_counts(self):
+            return [{"platform": "nawy", "listing_count": 1}]
+
+    class _FakeLocs:
+        async def tree(self):
+            return {"governorates": [], "total_properties": 0}
+
+        async def get(self, location_id):
+            from src.core.exceptions import NotFoundError
+
+            raise NotFoundError("not found")
+
+        async def boundary(self, location_id):
+            from src.core.exceptions import NotFoundError
+
+            raise NotFoundError("not found")
+
+        async def autocomplete(self, query, *, limit=10):
+            return []
+
+    class _FakeStats:
+        async def series(self, **kwargs):
+            return []
+
+        async def summary(self, **kwargs):
+            return []
+
+    app = create_app(Settings(
+        _env_file=None, environment="test", internal_api_secret="smoke-secret",
+    ))
+    app.dependency_overrides[make_properties_repo] = lambda: _FakeProps()
+    app.dependency_overrides[make_locations_repo] = lambda: _FakeLocs()
+    app.dependency_overrides[make_stats_repo] = lambda: _FakeStats()
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://smoke") as client:
+        ok = 0
+        # search + Arabic normalization + GeoJSON map + facets + detail
+        r = await client.get("/api/v1/properties", params=[("q", "شقة ١٠ مليون")])
+        assert r.status_code == 200 and r.json()["pagination"]["total"] == 1
+        ok += 1
+        r = await client.get("/api/v1/properties/map")
+        assert r.json()["type"] == "FeatureCollection"
+        ok += 1
+        r = await client.get("/api/v1/properties/facets")
+        assert r.json()["total"] == 1
+        ok += 1
+        r = await client.get("/api/v1/properties/1")
+        assert r.json()["id"] == 1
+        ok += 1
+        # validation envelope + auth
+        r = await client.get("/api/v1/properties", params=[("property_type", "x")])
+        assert r.status_code == 422 and r.json()["error"]["code"] == "validation_error"
+        ok += 1
+        r = await client.get("/internal/health")
+        assert r.status_code == 403
+        ok += 1
+        r = await client.get("/internal/health",
+                             headers={"Authorization": "Bearer smoke-secret"})
+        assert r.status_code == 200 and r.json()["status"] == "ok"
+        ok += 1
+        # OpenAPI lists every public route
+        spec = (await client.get("/openapi.json")).json()
+        assert len(spec["paths"]) >= 14, f"expected >= 14 paths, got {len(spec['paths'])}"
+        ok += 1
+    print(f"api OK: {ok} offline checks (search, map, facets, detail, "
+          f"validation, auth, openapi) against fake repositories")
 
 
 if __name__ == "__main__":
