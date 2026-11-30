@@ -58,16 +58,56 @@ def _is_pooler_url(url: URL) -> bool:
     return _POOLER_HOST_MARKER in host
 
 
+def _is_postgres_url(url: URL) -> bool:
+    """True for any postgres scheme — including the legacy ``postgres://``
+    form, whose *backend name* SQLAlchemy reports as ``postgres`` (no
+    ``ql``). Missing this would silently skip the pool, pre-ping and ssl
+    arguments for a whole family of Neon URLs."""
+    return url.get_backend_name() in ("postgresql", "postgres")
+
+
+def _translate_sslmode(url: URL) -> URL:
+    """Move the URL's ``sslmode`` query parameter into asyncpg's world.
+
+    SQLAlchemy hands every URL query parameter to the DBAPI's
+    ``connect()`` as a keyword — and asyncpg has no ``sslmode`` keyword
+    (it takes ``ssl=``). ``engine_kwargs`` already mirrors the mode into
+    ``connect_args['ssl']``; this strips the original parameter so it
+    never reaches ``connect()`` and breaks it. URLs without ``sslmode``
+    (the common case — Render injects a bare host) pass through
+    unchanged.
+    """
+    if not url.query or "sslmode" not in url.query:
+        return url
+    query = dict(url.query)
+    query.pop("sslmode")
+    return url.set(query=query)
+
+
 def engine_kwargs(url: URL, settings: Settings) -> dict[str, Any]:
     """Pure builder of ``create_async_engine`` kwargs (unit-tested).
 
     Kept side-effect-free so the Neon-specific decisions (pre-ping,
-    pooler statement cache, pool sizing) are testable without a database.
-    SQLite (test path via aiosqlite) accepts none of the pool arguments,
-    so they are postgres-only.
+    pooler statement cache, ssl handling, pool sizing) are testable
+    without a database. SQLite (test path via aiosqlite) accepts none of
+    the pool arguments, so they are postgres-only.
+
+    SSL: asyncpg has no ``sslmode`` keyword — it takes ``ssl=`` (a mode
+    name, an SSLContext, or None). Neon (and the repo's ``.env.example``)
+    hand out URLs with ``?sslmode=require``, so the URL's ``sslmode``
+    query parameter is translated to asyncpg's ``ssl`` argument instead
+    of leaking into ``connect()`` as an unexpected keyword.
     """
     kwargs: dict[str, Any] = {"echo": settings.db_echo}
-    if url.get_backend_name() == "postgresql":
+    if _is_postgres_url(url):
+        connect_args: dict[str, Any] = {}
+        sslmode = url.query.get("sslmode") if url.query else None
+        if isinstance(sslmode, str):
+            # asyncpg accepts the same mode names libpq does, minus
+            # "prefer" (it maps to ssl=None — let asyncpg negotiate).
+            connect_args["ssl"] = None if sslmode == "prefer" else sslmode
+        else:
+            connect_args["ssl"] = "require"  # Neon requires TLS by default
         kwargs.update(
             pool_size=settings.db_pool_size,
             max_overflow=settings.db_max_overflow,
@@ -75,10 +115,10 @@ def engine_kwargs(url: URL, settings: Settings) -> dict[str, Any]:
             # Neon autosuspend drops idle connections; recycle them
             # instead of surfacing "connection was closed mid-operation".
             pool_pre_ping=True,
-            connect_args={"ssl":"require"}
+            connect_args=connect_args,
         )
         if _is_pooler_url(url):
-            kwargs["connect_args"].update(statement_cache_size=0)
+            connect_args.update(statement_cache_size=0)
     return kwargs
 
 
@@ -102,11 +142,13 @@ def create_db_engine(
             details={"scheme": url.split(":", 1)[0]},
         ) from error
 
+    parsed = _translate_sslmode(parsed)
+
     engine = create_async_engine(
         parsed, **engine_kwargs(parsed, settings)
     )
 
-    if parsed.get_backend_name() == "postgresql":
+    if _is_postgres_url(parsed):
         timeout_ms = settings.db_statement_timeout_ms
         event.listens_for(engine.sync_engine, "begin")(
             _make_statement_timeout_hook(timeout_ms)
