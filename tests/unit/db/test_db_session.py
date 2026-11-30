@@ -59,6 +59,50 @@ class TestEngineKwargs:
         assert "pool_size" not in kwargs
         assert "connect_args" not in kwargs
 
+    def test_legacy_postgres_scheme_gets_pool_and_ssl(self, settings):
+        """``postgres://`` URLs (Neon's copy button) must not silently
+        skip the pool/pre-ping/ssl kwargs — their backend name is
+        ``postgres``, not ``postgresql``."""
+        kwargs = engine_kwargs(
+            make_url("postgres://u:p@ep-x.neon.tech/db"), settings
+        )
+        assert kwargs["pool_pre_ping"] is True
+        assert kwargs["connect_args"]["ssl"] == "require"
+
+    def test_sslmode_query_translated_to_asyncpg_ssl(self, settings):
+        """asyncpg has no ``sslmode`` connect kwarg — the URL parameter
+        is mirrored into ``ssl`` (and stripped from the URL, below)."""
+        kwargs = engine_kwargs(
+            make_url("postgresql://u:p@h/db?sslmode=require"), settings
+        )
+        assert kwargs["connect_args"]["ssl"] == "require"
+        kwargs = engine_kwargs(
+            make_url("postgresql://u:p@h/db?sslmode=disable"), settings
+        )
+        assert kwargs["connect_args"]["ssl"] == "disable"
+
+    def test_sslmode_prefer_maps_to_unencrypted(self, settings):
+        kwargs = engine_kwargs(
+            make_url("postgresql://u:p@h/db?sslmode=prefer"), settings
+        )
+        assert kwargs["connect_args"]["ssl"] is None
+
+    def test_translate_sslmode_strips_query_parameter(self):
+        """SQLAlchemy forwards every URL query param to connect();
+        sslmode must be removed so asyncpg never sees the keyword."""
+        from src.db.session import _translate_sslmode
+
+        url = make_url("postgres://u:p@h/db?sslmode=require&application_name=x")
+        translated = _translate_sslmode(url)
+        assert "sslmode" not in translated.query
+        assert translated.query["application_name"] == "x"
+
+    def test_translate_sslmode_noop_without_parameter(self):
+        from src.db.session import _translate_sslmode
+
+        url = make_url("postgres://u:p@h/db")
+        assert _translate_sslmode(url) is url
+
 
 class TestCreateDbEngine:
     def test_missing_url_raises_configuration_error(self, make_settings):
