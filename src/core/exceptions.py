@@ -249,6 +249,15 @@ class NotFoundError(REAError):
     http_status = 404
 
 
+class InvalidInputError(REAError):
+    """A semantically invalid request payload (policy limits, unknown
+    references) — distinct from ``RequestValidationError``, which is
+    FastAPI's schema-shape 422. Same status, same envelope."""
+
+    code = "validation_error"
+    http_status = 422
+
+
 class NotAuthenticatedError(REAError):
     code = "not_authenticated"
     http_status = 401

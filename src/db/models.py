@@ -361,6 +361,13 @@ class ChatSession(Base):
     last_active_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()"), nullable=False
     )
+    user_key: Mapped[str] = mapped_column(
+        String(64),
+        server_default=text("''"),
+        nullable=False,
+        index=True,
+        comment="Hashed caller identity (core/security.py); '' = pre-0006 row",
+    )
     state: Mapped[dict[str, Any] | None] = mapped_column(
         JSONB, comment="LangGraph state snapshot (criteria, intent, artifacts)"
     )
@@ -389,6 +396,11 @@ class ChatMessage(Base):
         nullable=True,
         comment="Constrained compressed-file lake keys + metadata (max 3 per turn)",
     )
+    blocks: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSONB,
+        nullable=True,
+        comment="Assistant turn's envelope blocks (§5): text/properties/chart/survey/report",
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()"), nullable=False
     )
@@ -403,9 +415,56 @@ class ChatMessage(Base):
     )
 
 
+class ChatReport(Base):
+    """A generated market report (§4 report tool), persisted for download.
+
+    Reports are expensive (deep_synthesis — the flagship 20-RPD budgets),
+    so a generated report is stored once and fetched by id: the download
+    endpoint is quota-checked (``rate_limit_report_downloads_per_day``)
+    but regeneration is never implied by a re-read. ``user_key`` is the
+    opaque identity from :mod:`src.core.security` — never raw PII.
+    """
+
+    __tablename__ = "chat_reports"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    session_id: Mapped[UUID] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("chat_sessions.id", name="fk_chat_reports_session_id_chat_sessions"),
+        index=True,
+    )
+    # Indexed via the composite ix_chat_reports_user_created below.
+    user_key: Mapped[str] = mapped_column(
+        String(64),
+        comment="Hashed caller identity (core/security.py)",
+    )
+    title: Mapped[str] = mapped_column(String(200))
+    content: Mapped[str] = mapped_column(Text, comment="Markdown body")
+    # Data lineage: which stats/filters the report was generated from —
+    # the "based on 42 listings" statement stays auditable.
+    context: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    # Report generation counter (session-scoped sequence for stable ids).
+    version: Mapped[int] = mapped_column(
+        SmallInteger, server_default=text("1"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()"), nullable=False
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+        comment="Optional retention bound; NULL = keep while session exists",
+    )
+
+    __table_args__ = (
+        Index("ix_chat_reports_user_created", "user_key", "created_at"),
+    )
+
+
 __all__ = [
     "Base",
     "ChatMessage",
+    "ChatReport",
     "ChatSession",
     "Financial",
     "Location",

@@ -863,6 +863,98 @@ def build_platform_count_select() -> Select:
     )
 
 
+# ---------------------------------------------------------------------------
+# Hybrid semantic search (§4 Layer 3): vector + full-text, fused with RRF
+# ---------------------------------------------------------------------------
+
+
+def build_semantic_candidates_select(
+    query: str, *, limit: int = 100
+) -> Select:
+    """Full-text candidate leg of the hybrid query.
+
+    Ranked by ``ts_rank`` over the ``tsv`` generated column (GIN,
+    ``simple`` config — normalization happened at write time); returns
+    (id, rank) pairs the fuser combines with the vector leg's scores.
+    """
+    ts_query = func.plainto_tsquery("simple", query)
+    return (
+        select(Property.id, func.ts_rank(Property.tsv, ts_query).label("rank"))
+        .where(Property.is_active.is_(True), Property.tsv.op("@@")(ts_query))
+        .order_by(func.ts_rank(Property.tsv, ts_query).desc())
+        .limit(limit)
+    )
+
+
+def build_semantic_vector_select(
+    embedding: list[float], *, limit: int = 100
+) -> Select:
+    """Vector candidate leg: cosine distance over the HNSW halfvec index.
+
+    The embedding arrives already truncated to 768 dims (the query-side
+    half of the Matryoshka contract, §4 Layer 3); the cast mirrors the
+    stored column type so the HNSW index serves the comparison.
+    """
+    vector = _halfvec_literal(embedding)
+    return (
+        select(
+            Property.id,
+            (literal(1.0) - Property.embedding.cosine_distance(vector)).label(
+                "score"
+            ),
+        )
+        .where(Property.is_active.is_(True))
+        .order_by(Property.embedding.cosine_distance(vector))
+        .limit(limit)
+    )
+
+
+def _halfvec_literal(embedding: list[float]) -> ColumnElement[Any]:
+    """A parameterized ``halfvec`` bind from a float list.
+
+    Rendered as a typed bind parameter (``%(param)s`` with a HALFVEC
+    cast on the column comparison) so pgvector's bind processor formats
+    the vector while the value stays a bound parameter — injection-safe
+    by construction, and the HNSW index serves the comparison.
+    """
+    from pgvector.sqlalchemy.halfvec import HALFVEC
+
+    dim = embedding_dimensions()
+    return literal(embedding, type_=HALFVEC(dim)).self_group()
+
+
+# The stored halfvec dimension (import kept local: models imports nothing
+# from this module, and search imports models — the dimension constant is
+# duplicated nowhere else).
+def embedding_dimensions() -> int:
+    from src.db.models import EMBEDDING_DIMENSIONS
+
+    return EMBEDDING_DIMENSIONS
+
+
+def reciprocal_rank_fusion(
+    text_ranks: list[tuple[int, float]],
+    vector_scores: list[tuple[int, float]],
+    *,
+    k: int = 60,
+    limit: int = 20,
+) -> list[tuple[int, float]]:
+    """Fuse two ranked lists into one (RRF, §4 Layer 3).
+
+    ``score(d) = Σ 1 / (k + rank_i(d))`` over both legs — rank-based, so
+    incomparable score scales (ts_rank vs cosine similarity) never meet;
+    ``k=60`` is the literature default, damping the head of either list
+    so one leg cannot dominate. Pure function: unit-tested directly.
+    """
+    fused: dict[int, float] = {}
+    for rank, (property_id, _score) in enumerate(text_ranks, start=1):
+        fused[property_id] = fused.get(property_id, 0.0) + 1.0 / (k + rank)
+    for rank, (property_id, _score) in enumerate(vector_scores, start=1):
+        fused[property_id] = fused.get(property_id, 0.0) + 1.0 / (k + rank)
+    ranked = sorted(fused.items(), key=lambda pair: (-pair[1], pair[0]))
+    return ranked[:limit]
+
+
 def compile_statement(statement: Select) -> str:
     """Compile to postgres SQL — used by unit tests and the live
     verification script to assert which predicates reach the database."""
@@ -892,6 +984,9 @@ __all__ = [
     "build_platform_count_select",
     "build_price_stats_select",
     "build_property_select",
+    "build_semantic_candidates_select",
+    "build_semantic_vector_select",
     "build_where",
     "compile_statement",
+    "reciprocal_rank_fusion",
 ]

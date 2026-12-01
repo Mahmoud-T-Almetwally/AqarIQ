@@ -24,7 +24,10 @@ State contract (later phases read these from API dependencies):
 * ``app.state.db_session_factory`` — ``async_sessionmaker`` or ``None``;
 * ``app.state.llm_tracker`` — :class:`UsageTracker` (always present);
 * ``app.state.llm_rings`` — :class:`KeyRingSet` (always present);
-* ``app.state.llm_pool`` — :class:`LLMPool` or ``None`` (no credentials).
+* ``app.state.llm_pool`` — :class:`LLMPool` or ``None`` (no credentials);
+* ``app.state.chat_rate_limiter`` — :class:`ChatRateLimiter`;
+* ``app.state.query_embedder`` — :class:`QueryEmbedder` or ``None``;
+* ``app.state.storage`` — :class:`StorageClient` or ``None``.
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from src.agent.llm.pool import LLMStack, make_llm_stack
 from src.agent.llm.telemetry import RedisUsageStore, telemetry_flush_loop
+from src.agent.tools.semantic_search import QueryEmbedder
 from src.api.internal import router as internal_router
 from src.api.router import api_router
 from src.core.config import Settings, get_settings
@@ -47,6 +51,7 @@ from src.core.logging import (
     get_logger,
     setup_logging,
 )
+from src.core.rate_limit import ChatRateLimiter
 from src.db.session import (
     create_db_engine,
     create_session_factory,
@@ -54,6 +59,7 @@ from src.db.session import (
     ping_database,
 )
 from src.services.redis_client import RedisClient, make_redis_client
+from src.services.storage_client import StorageClient, make_storage_client
 
 logger = get_logger(__name__)
 
@@ -151,12 +157,42 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             interval_seconds=settings.llm_telemetry_flush_seconds,
         )
 
+    # ── Agent layer: chat limiter, query embedder, lake client ─────
+    # The chat rate limiter exists even without Redis (in-memory
+    # fallback enforces the same fixed windows, core/rate_limit.py).
+    app.state.chat_rate_limiter = ChatRateLimiter(settings, redis=redis_client)
+
+    # Query-side embedding (semantic search); None without credentials.
+    app.state.query_embedder = QueryEmbedder.from_settings(settings)
+
+    # Object-lake client for chat attachments; unconfigured storage
+    # leaves chat uploads on the local fallback (dev) and logs once.
+    storage_client: StorageClient | None = None
+    if (
+        settings.s3_endpoint_url
+        and settings.s3_bucket
+        and settings.s3_access_key_id
+        and settings.s3_secret_access_key
+    ):
+        try:
+            storage_client = make_storage_client(settings)
+        except Exception as error:  # noqa: BLE001 - degraded, not fatal
+            logger.warning("app.storage_unavailable", error=str(error)[:200])
+    else:
+        logger.info("app.storage_skipped_not_configured")
+    app.state.storage = storage_client
+
     # §3: the in-process RabbitMQ consumer (etl/consumer.py) starts
     # here in the ETL phase, after Redis and DB are wired.
 
     yield
 
     # ── Shutdown: reverse startup order ────────────────────────────────
+    if getattr(app.state, "query_embedder", None) is not None:
+        await app.state.query_embedder.aclose()
+    app.state.query_embedder = None
+    app.state.chat_rate_limiter = None
+    app.state.storage = None
     if flush_task is not None:
         flush_task.cancel()
         await asyncio.gather(flush_task, return_exceptions=True)

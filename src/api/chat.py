@@ -1,0 +1,738 @@
+"""Chat router — the agent's HTTP + SSE surface (§4, §5).
+
+Endpoints (under ``/api/v1/chat``):
+
+====================================== =====================================
+Endpoint                               Purpose
+====================================== =====================================
+``POST /chat/sessions``                Start a conversation (optional first
+                                       message; sessions quota applies)
+``GET  /chat/sessions``                The caller's sessions
+``GET  /chat/sessions/{id}``           Session info + state summary
+``GET  /chat/sessions/{id}/messages``  History with blocks (UI reload)
+``POST /chat/sessions/{id}/messages``  One turn — SSE stream or JSON
+``POST /chat/sessions/{id}/survey``    Survey answers → resume the graph
+``POST /chat/uploads``                 Attachment upload → lake ticket ids
+``GET  /chat/reports/{id}/download``   Report download (quota-checked)
+``GET  /chat/quota``                   Remaining budgets for this caller
+====================================== =====================================
+
+**SSE protocol** (``text/event-stream``, direct from Render — §4: never
+proxied through Vercel). Events arrive live as the turn progresses:
+``message_start`` → ``tool_start``/``tool_end`` (per tool, with duration
+and status) → ``block`` (per envelope block, the moment it is ready) →
+``done`` (the authoritative full envelope) | ``error``. Comment
+heartbeats keep proxies from idling the stream during slow turns. Live
+``block`` events show progress in arrival order; ``done`` carries the
+canonical block order (text first) — the frontend renders live and
+re-renders from ``done``.
+
+**Quotas** (``core/rate_limit.py``): every repeatable action is metered
+per user (hashed identity from ``core/security.py``) — messages
+(10/hour, 20/day), sessions (5/day), uploads (10/day), report
+downloads (10/day), report generation (3/day, the deep-synthesis
+budget, enforced by the graph's pre-tool gate). 429 responses carry
+``Retry-After`` and the action's limits.
+
+**Attachments**: uploads return lake-backed ticket ids; a message may
+reference at most ``chat_max_attachments_per_message`` of them and a
+session at most ``chat_max_attachments_per_chat``. Valid tickets are
+resolved to their lake keys and stored on the message row
+(``attached_files``) — raw URLs never enter the payload (§2).
+
+**Persistence discipline**: the user message is stored *before* the
+graph runs (a crash mid-turn loses the answer, never the question), and
+the assistant message + blocks + state snapshot are stored after —
+``done`` means persisted.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any, AsyncIterator, Callable
+
+from fastapi import APIRouter, Request
+from fastapi.responses import PlainTextResponse, StreamingResponse
+
+from src.agent.blocks import (
+    ChatEnvelope,
+    EVENT_DONE,
+    EVENT_ERROR,
+    EVENT_MESSAGE_START,
+    UsageBlock,
+    sse_frame,
+)
+from src.agent.graph import AgentGraph
+from src.agent.guardrails import Guardrails
+from src.agent.intent import IntentRouter
+from src.agent.state import AgentState, PHASE_AWAITING_CRITERIA
+from src.agent.tools.base import ToolContext
+from src.agent.tools.survey_gen import apply_survey_answers
+from src.api.chat_schemas import (
+    CreateSessionRequest,
+    SendMessageRequest,
+    SurveyAnswersRequest,
+)
+from src.api.deps import ChatDeps, ChatDepsDep
+from src.core.exceptions import (
+    REAError,
+    InvalidInputError,
+)
+from src.core.logging import get_logger
+from src.core.security import ChatIdentity
+from src.db.repositories.chat import ChatRepository
+
+logger = get_logger(__name__)
+
+router = APIRouter(prefix="/chat", tags=["chat"])
+
+
+def _build_graph(
+    deps: ChatDeps,
+    identity: ChatIdentity,
+    on_event: Callable[[str, dict[str, Any]], Any] | None,
+) -> AgentGraph:
+    async def pre_tool_hook(tool_name: str) -> None:
+        """Quota gate for expensive tools (the reports generation cap)."""
+        await deps.limiter.check_and_increment("reports", identity.user_key)
+
+    return AgentGraph(
+        intent_router=IntentRouter(deps.pool),
+        guardrails=Guardrails(deps.pool),
+        on_event=on_event,
+        pre_tool_hook=pre_tool_hook,
+    )
+
+
+def _tool_context(
+    deps: ChatDeps, session_id: str, identity: ChatIdentity
+) -> ToolContext:
+    return ToolContext(
+        session_factory=deps.session_factory,
+        settings=deps.settings,
+        pool=deps.pool,
+        redis=deps.redis,
+        cache_version=deps.settings.cache_version,
+        session_id=session_id,
+        user_id=identity.user_key,
+        device_id=identity.device_key,
+        shared={"query_embedder": deps.query_embedder},
+    )
+
+
+async def _load_state(
+    deps: ChatDeps, session_id: str, identity: ChatIdentity
+) -> AgentState:
+    """Ownership-checked state load (foreign ids are a 404)."""
+    async with deps.session_factory() as session:
+        repo = ChatRepository(session)
+        row = await repo.get_session(
+            uuid.UUID(session_id), user_key=identity.user_key
+        )
+        return AgentState.from_snapshot(session_id, row.get("state"))
+
+
+def _validate_message_length(message: str, deps: ChatDeps) -> None:
+    """Reject over-length messages with the standard 422 envelope (the
+    schema allows 4000 chars of transport; the policy cap is tighter)."""
+    limit = deps.settings.chat_message_max_length
+    if len(message) > limit:
+        raise InvalidInputError(
+            f"Message too long ({len(message)} > {limit} characters).",
+            details={"limit": limit, "received": len(message)},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Attachments: ticket registry (uploads validated & resolved at use time)
+# ---------------------------------------------------------------------------
+
+# Local-dev stand-in for the object lake (no S3 configured): keeps the
+# upload flow complete without credentials; never used in production.
+_LOCAL_UPLOADS: dict[str, dict[str, Any]] = {}
+
+_EXT_FOR_CONTENT_TYPE = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "application/pdf": ".pdf",
+}
+
+
+async def _resolve_attachments(
+    deps: ChatDeps,
+    identity: ChatIdentity,
+    tickets: list[str],
+    session_id: uuid.UUID,
+) -> list[dict[str, Any]]:
+    """Upload tickets → constrained attached_files descriptors.
+
+    Enforces, in order: the per-message cap, ticket validity (uploaded
+    by this user), and the per-session cap (counted from stored turns).
+    Raises :class:`ValidationError` with the offending bound so the
+    client gets an actionable 422, not a silent drop.
+    """
+    settings = deps.settings
+    if len(tickets) > settings.chat_max_attachments_per_message:
+        raise InvalidInputError(
+            "Too many attachments for one message.",
+            details={
+                "limit": settings.chat_max_attachments_per_message,
+                "received": len(tickets),
+            },
+        )
+
+    async with deps.session_factory() as session:
+        repo = ChatRepository(session)
+        already = await repo.count_session_attachments(session_id)
+
+    resolved: list[dict[str, Any]] = []
+    for ticket in tickets:
+        if ticket in _LOCAL_UPLOADS:
+            entry = _LOCAL_UPLOADS[ticket]
+            resolved.append(
+                {
+                    "key": f"local://{ticket}{entry['ext']}",
+                    "ext": entry["ext"],
+                    "size_bytes": entry["size"],
+                }
+            )
+            continue
+        # Lake-backed ticket: the key embeds the uploader's hashed id —
+        # recompute and verify existence instead of trusting the id.
+        prefix = f"chat/{identity.user_key}/{ticket}"
+        if deps.storage is None:
+            raise InvalidInputError(
+                "Unknown attachment ticket.", details={"ticket": ticket}
+            )
+        matches = await deps.storage.list_keys(prefix=prefix, limit=2)
+        if not matches:
+            raise InvalidInputError(
+                "Unknown attachment ticket.", details={"ticket": ticket}
+            )
+        key = matches[0]
+        resolved.append(
+            {
+                "key": key,
+                "ext": "." + key.rsplit(".", 1)[-1],
+                "size_bytes": None,  # HEAD per file: not worth a call
+            }
+        )
+
+    if already + len(resolved) > settings.chat_max_attachments_per_chat:
+        raise InvalidInputError(
+            "Attachment limit for this conversation reached.",
+            details={
+                "limit": settings.chat_max_attachments_per_chat,
+                "already_attached": already,
+            },
+        )
+    return resolved
+
+
+# ---------------------------------------------------------------------------
+# Sessions
+# ---------------------------------------------------------------------------
+
+
+@router.post("/sessions")
+async def create_session(
+    payload: CreateSessionRequest, deps: ChatDepsDep
+) -> dict[str, Any]:
+    """Start a conversation; with a first message, run the first turn."""
+    identity = deps.identity
+    await deps.limiter.check_and_increment("sessions", identity.user_key)
+
+    async with deps.session_factory() as session:
+        repo = ChatRepository(session)
+        created = await repo.create_session(user_key=identity.user_key)
+
+    session_id = created["id"]
+    if payload.message:
+        _validate_message_length(payload.message, deps)
+        # A first message consumes the message quota like any turn, and
+        # is stored like any turn (crash-safe ordering, same as
+        # send_message: the question persists before the graph runs).
+        await deps.limiter.check_and_increment("messages", identity.user_key)
+        async with deps.session_factory() as session:
+            repo = ChatRepository(session)
+            await repo.add_message(
+                uuid.UUID(session_id), role="user", content=payload.message
+            )
+        envelope = await _run_turn(
+            deps, session_id, identity, payload.message, survey_answers=None
+        )
+        return {
+            "session": _public_session(created),
+            "envelope": json.loads(envelope.model_dump_json()),
+        }
+    return {"session": _public_session(created), "envelope": None}
+
+
+@router.get("/sessions")
+async def list_sessions(deps: ChatDepsDep) -> dict[str, Any]:
+    """The caller's sessions (ownership by hashed identity)."""
+    async with deps.session_factory() as session:
+        repo = ChatRepository(session)
+        sessions = await repo.list_sessions(user_key=deps.identity.user_key)
+    return {"sessions": [_public_session(s) for s in sessions]}
+
+
+@router.get("/sessions/{session_id}")
+async def get_session(session_id: uuid.UUID, deps: ChatDepsDep) -> dict[str, Any]:
+    async with deps.session_factory() as session:
+        repo = ChatRepository(session)
+        row = await repo.get_session(
+            session_id, user_key=deps.identity.user_key
+        )
+    state = AgentState.from_snapshot(str(session_id), row.get("state"))
+    return {
+        "session": _public_session(row),
+        "phase": state.phase,
+        "criteria": state.criteria.model_dump(exclude_defaults=True),
+        "has_pending_survey": state.pending_survey is not None,
+    }
+
+
+@router.get("/sessions/{session_id}/messages")
+async def list_messages(
+    session_id: uuid.UUID, deps: ChatDepsDep, limit: int = 50
+) -> dict[str, Any]:
+    """History with blocks — the UI reload path (artifacts replay from
+    storage, tools never re-run)."""
+    async with deps.session_factory() as session:
+        repo = ChatRepository(session)
+        # Ownership check first (404 on foreign ids).
+        await repo.get_session(session_id, user_key=deps.identity.user_key)
+        messages = await repo.list_messages(session_id, limit=limit)
+    return {"messages": messages}
+
+
+# ---------------------------------------------------------------------------
+# The turn (SSE or JSON)
+# ---------------------------------------------------------------------------
+
+
+@router.post("/sessions/{session_id}/messages")
+async def send_message(
+    session_id: uuid.UUID,
+    payload: SendMessageRequest,
+    deps: ChatDepsDep,
+) -> Any:
+    """One chat turn.
+
+    ``stream=true`` (default): ``text/event-stream`` with the live event
+    protocol. ``stream=false``: the complete envelope as JSON.
+    """
+    identity = deps.identity
+    await deps.limiter.check_and_increment("messages", identity.user_key)
+    _validate_message_length(payload.message, deps)
+
+    # Ownership + existence, then the question stored before the turn
+    # runs (crash-safe ordering: lose the answer, never the question).
+    await _load_state(deps, str(session_id), identity)
+    attachments = (
+        await _resolve_attachments(
+            deps, identity, payload.attachments, session_id
+        )
+        if payload.attachments
+        else None
+    )
+    async with deps.session_factory() as session:
+        repo = ChatRepository(session)
+        await repo.add_message(
+            session_id,
+            role="user",
+            content=payload.message,
+            attached_files=attachments,
+        )
+
+    if payload.stream:
+        return StreamingResponse(
+            _turn_stream(
+                deps, str(session_id), identity, payload.message,
+                payload.survey_answers,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    envelope = await _run_turn(
+        deps,
+        str(session_id),
+        identity,
+        payload.message,
+        survey_answers=payload.survey_answers,
+    )
+    return json.loads(envelope.model_dump_json())
+
+
+@router.post("/sessions/{session_id}/survey")
+async def submit_survey(
+    session_id: uuid.UUID,
+    payload: SurveyAnswersRequest,
+    deps: ChatDepsDep,
+) -> Any:
+    """Resume the graph with structured survey answers — the survey
+    block's "one extra round-trip" (§4), metered as a message turn."""
+    identity = deps.identity
+    await deps.limiter.check_and_increment("messages", identity.user_key)
+
+    state = await _load_state(deps, str(session_id), identity)
+    if state.phase != PHASE_AWAITING_CRITERIA or not state.pending_survey:
+        return _error_payload(
+            "No pending survey for this session.", code="no_pending_survey"
+        )
+
+    async with deps.session_factory() as session:
+        repo = ChatRepository(session)
+        await repo.add_message(
+            session_id,
+            role="user",
+            content=json.dumps(payload.answers, ensure_ascii=False),
+        )
+
+    # The structured path carries its own routing: the API knows this
+    # is a survey answer, so the graph skips the Jev call (intent_hint).
+    envelope = await _execute_turn(
+        deps,
+        str(session_id),
+        identity,
+        json.dumps(payload.answers, ensure_ascii=False),
+        survey_answers=payload.answers,
+        on_event=None,
+        intent_hint="survey_response",
+    )
+    return json.loads(envelope.model_dump_json())
+
+
+# ---------------------------------------------------------------------------
+# Uploads & reports
+# ---------------------------------------------------------------------------
+
+
+@router.post("/uploads")
+async def upload_attachment(
+    request: Request, deps: ChatDepsDep
+) -> dict[str, Any]:
+    """Store one attachment in the lake; returns a ticket id.
+
+    Bounds (settings): 2 MiB per file, extensions .jpg/.jpeg/.png/.webp/
+    .pdf, per-message/per-chat caps enforced at message time. The
+    uploads quota (10/day) applies per user.
+    """
+    identity = deps.identity
+    await deps.limiter.check_and_increment("uploads", identity.user_key)
+
+    settings = deps.settings
+    content_type = (request.headers.get("content-type") or "").split(";")[0]
+    ext = _EXT_FOR_CONTENT_TYPE.get(content_type)
+    if ext is None:
+        return _error_payload(
+            "Unsupported attachment type. Allowed: JPG, PNG, WebP, PDF.",
+            code="unsupported_media_type",
+        )
+
+    body = await request.body()
+    if not body:
+        return _error_payload("Empty upload.", code="empty_upload")
+    if len(body) > settings.chat_max_attachment_bytes:
+        return _error_payload(
+            "Attachment too large (max 2 MiB).", code="attachment_too_large"
+        )
+
+    ticket = uuid.uuid4().hex[:16]
+    if deps.storage is not None:
+        key = f"chat/{identity.user_key}/{ticket}{ext}"
+        await deps.storage.put_bytes(key, body)
+    else:
+        # No lake configured (local dev): a process-local ticket keeps
+        # the flow testable end-to-end; the message-time validator
+        # accepts exactly these.
+        _LOCAL_UPLOADS[ticket] = {"ext": ext, "size": len(body)}
+        key = f"local://{ticket}{ext}"
+
+    return {
+        "ticket": ticket,
+        "key": key,
+        "ext": ext,
+        "size_bytes": len(body),
+        "max_per_message": settings.chat_max_attachments_per_message,
+        "max_per_chat": settings.chat_max_attachments_per_chat,
+    }
+
+
+@router.get("/reports/{report_id}/download")
+async def download_report(
+    report_id: int, deps: ChatDepsDep, format: str = "json"
+) -> Any:
+    """Fetch a generated report (quota-checked, ownership-checked).
+
+    ``format=json`` (default): the full report payload for in-app
+    rendering. ``format=md|txt``: the report body as a downloadable
+    file (``text/markdown``) with a content-disposition filename —
+    the "generated reports" download the chat UI offers.
+    """
+    identity = deps.identity
+    await deps.limiter.check_and_increment(
+        "report_downloads", identity.user_key
+    )
+    async with deps.session_factory() as session:
+        repo = ChatRepository(session)
+        report = await repo.get_report(report_id, user_key=identity.user_key)
+
+    if format in ("md", "txt"):
+        safe_title = _safe_filename(report["title"] or f"report-{report_id}")
+        return PlainTextResponse(
+            report["content"],
+            media_type="text/markdown; charset=utf-8",
+            headers={
+                "Content-Disposition": (
+                    f'attachment; filename="{safe_title}.md"'
+                ),
+            },
+        )
+
+    return {
+        "id": report["id"],
+        "session_id": report["session_id"],
+        "title": report["title"],
+        "md": report["content"],
+        "context": report["context"],
+        "created_at": report["created_at"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Quota visibility
+# ---------------------------------------------------------------------------
+
+
+@router.get("/quota")
+async def get_quota(deps: ChatDepsDep) -> dict[str, Any]:
+    """Remaining budgets for the caller (a read — consumes nothing)."""
+    from src.core.rate_limit import KNOWN_ACTIONS
+
+    identity = deps.identity
+    remaining: dict[str, Any] = {}
+    for action in KNOWN_ACTIONS:
+        remaining[action] = await deps.limiter.remaining(
+            action, identity.user_key
+        )
+    return {
+        "user_key": identity.user_key,
+        "remaining": remaining,
+        "limits": {
+            "messages_per_hour": deps.settings.rate_limit_messages_per_hour,
+            "messages_per_day": deps.settings.rate_limit_messages_per_day,
+            "sessions_per_day": deps.settings.rate_limit_sessions_per_day,
+            "uploads_per_day": deps.settings.rate_limit_uploads_per_day,
+            "report_downloads_per_day": (
+                deps.settings.rate_limit_report_downloads_per_day
+            ),
+            "reports_per_day": deps.settings.rate_limit_reports_per_day,
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
+# Turn execution (shared by stream and JSON paths)
+# ---------------------------------------------------------------------------
+
+
+async def _run_turn(
+    deps: ChatDeps,
+    session_id: str,
+    identity: ChatIdentity,
+    message: str,
+    *,
+    survey_answers: dict[str, Any] | None,
+) -> ChatEnvelope:
+    """Execute one turn without streaming; returns the envelope."""
+    return await _execute_turn(
+        deps, session_id, identity, message, survey_answers, on_event=None
+    )
+
+
+async def _execute_turn(
+    deps: ChatDeps,
+    session_id: str,
+    identity: ChatIdentity,
+    message: str,
+    survey_answers: dict[str, Any] | None,
+    *,
+    on_event: Callable[[str, dict[str, Any]], Any] | None,
+    intent_hint: str | None = None,
+) -> ChatEnvelope:
+    """The shared turn core: load state → run graph → persist → envelope.
+
+    ``on_event`` (the SSE path) receives every event live; the graph
+    itself holds the callback, so tool and block events fire the moment
+    they happen.
+    """
+    started = time.monotonic()
+    state = await _load_state(deps, session_id, identity)
+    if survey_answers:
+        # Structured answers land directly in the criteria (the same
+        # sanitizer the free-text path uses); the pending survey clears.
+        apply_survey_answers(state, survey_answers)
+        state.phase = "complete"
+        state.pending_survey = None
+
+    async def _emit(event: str, data: dict[str, Any]) -> None:
+        if on_event is not None:
+            await on_event(event, data)
+
+    await _emit(EVENT_MESSAGE_START, {"session_id": session_id})
+
+    graph = _build_graph(deps, identity, on_event=_emit)
+    context = _tool_context(deps, session_id, identity)
+    turn = await graph.run_turn(
+        context, state, message, intent_hint=intent_hint
+    )
+
+    # Persist the assistant turn + state snapshot (done = persisted).
+    async with deps.session_factory() as session:
+        repo = ChatRepository(session)
+        message_id = await repo.add_message(
+            uuid.UUID(session_id),
+            role="assistant",
+            content=_text_of(turn.blocks),
+            blocks=turn.blocks,
+        )
+        await repo.save_state_snapshot(
+            uuid.UUID(session_id), state.to_snapshot()
+        )
+
+    envelope = ChatEnvelope(
+        session_id=session_id,
+        message_id=message_id,
+        blocks=turn.blocks,  # type: ignore[arg-type]
+        usage=UsageBlock(
+            model=turn.models_used[-1] if turn.models_used else None,
+            provider=turn.provider,
+            ms=int((time.monotonic() - started) * 1000),
+            blocks=len(turn.blocks),
+            tool_calls=len(turn.tool_events),
+            llm_calls=turn.llm_calls,
+        ),
+        created_at=datetime.now(timezone.utc),
+    )
+    await _emit(
+        EVENT_DONE, json.loads(envelope.model_dump_json())
+    )
+    return envelope
+
+
+async def _turn_stream(
+    deps: ChatDeps,
+    session_id: str,
+    identity: ChatIdentity,
+    message: str,
+    survey_answers: dict[str, Any] | None,
+) -> AsyncIterator[str]:
+    """The SSE generator: live events as they happen, heartbeats between.
+
+    The turn runs in a task feeding an asyncio queue; this generator
+    drains the queue, converting receive timeouts into heartbeat
+    comments so intermediate proxies keep the connection open.
+    """
+    queue: asyncio.Queue[tuple[str, dict[str, Any]] | None] = asyncio.Queue()
+
+    async def on_event(event: str, data: dict[str, Any]) -> None:
+        await queue.put((event, data))
+
+    async def runner() -> None:
+        try:
+            await _execute_turn(
+                deps, session_id, identity, message, survey_answers,
+                on_event=on_event,
+            )
+        except REAError as error:
+            await queue.put(
+                (
+                    EVENT_ERROR,
+                    {
+                        "code": error.code,
+                        "message": error.message,
+                        "details": error.details,
+                    },
+                )
+            )
+        except Exception as error:  # noqa: BLE001 - the stream must close
+            logger.exception("chat.stream_failed", error=str(error))
+            await queue.put(
+                (
+                    EVENT_ERROR,
+                    {"code": "internal_error", "message": "The turn failed."},
+                )
+            )
+        finally:
+            await queue.put(None)
+
+    task = asyncio.create_task(runner())
+    try:
+        while True:
+            try:
+                item = await asyncio.wait_for(
+                    queue.get(),
+                    timeout=deps.settings.chat_stream_heartbeat_seconds,
+                )
+            except asyncio.TimeoutError:
+                yield ": heartbeat\n\n"
+                continue
+            if item is None:
+                break
+            event, data = item
+            yield sse_frame(event, data)
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _public_session(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "created_at": row.get("created_at"),
+        "last_active_at": row.get("last_active_at"),
+    }
+
+
+def _text_of(blocks: list[dict[str, Any]]) -> str:
+    """The assistant turn's searchable text (first text block, or a
+    summary line for artifact-only turns)."""
+    for block in blocks:
+        if block.get("type") == "text":
+            return str(block.get("md", ""))[:20000]
+    kinds = [str(b.get("type")) for b in blocks if b.get("type")]
+    return f"[{', '.join(kinds)}]" if kinds else ""
+
+
+def _error_payload(message: str, *, code: str) -> dict[str, Any]:
+    return {"error": {"code": code, "message": message}}
+
+
+def _safe_filename(title: str) -> str:
+    """A download-safe filename: ASCII alphanumerics, dashes, no dots."""
+    cleaned = "".join(
+        ch if ch.isascii() and (ch.isalnum() or ch == "-") else "-"
+        for ch in title
+    ).strip("-")
+    return cleaned[:60] or "report"
+
+
+__all__ = ["router"]

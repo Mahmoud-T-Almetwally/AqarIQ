@@ -21,11 +21,13 @@ The repositories own everything the query builders deliberately don't:
 ``MarketStatsRepository`` follow the same pattern for their aggregates.
 """
 
+from src.db.repositories.chat import ChatRepository
 from src.db.repositories.locations import LocationsRepository
 from src.db.repositories.market_stats import MarketStatsRepository
 from src.db.repositories.properties import PropertiesRepository
 
 __all__ = [
+    "ChatRepository",
     "LocationsRepository",
     "MarketStatsRepository",
     "PropertiesRepository",

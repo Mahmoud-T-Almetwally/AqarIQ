@@ -17,18 +17,24 @@ properties that matter for the free-tier deployment:
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import Depends, Header, Request
 from fastapi.security.utils import get_authorization_scheme_param
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from src.agent.llm.pool import LLMPool
+from src.agent.tools.semantic_search import QueryEmbedder
 from src.core.config import Settings, get_settings
-from src.core.exceptions import ConfigurationError, PermissionDeniedError
+from src.core.exceptions import ConfigurationError, DatabaseError, PermissionDeniedError
+from src.core.rate_limit import ChatRateLimiter
+from src.core.security import ChatIdentity, resolve_chat_identity
 from src.db.repositories.locations import LocationsRepository
 from src.db.repositories.market_stats import MarketStatsRepository
 from src.db.repositories.properties import PropertiesRepository
 from src.services.redis_client import RedisClient
+from src.services.storage_client import StorageClient
 
 
 def get_request_settings(request: Request) -> Settings:
@@ -123,6 +129,94 @@ StatsRepoDep = Annotated[MarketStatsRepository, Depends(make_stats_repo)]
 
 
 # ---------------------------------------------------------------------------
+# Chat / agent layer (§4)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ChatDeps:
+    """Everything one chat request needs, resolved once.
+
+    A dataclass (not a pile of separate dependencies) because the chat
+    handlers share the whole bundle — identity, limiter, LLM pool,
+    embedder, storage, session factory — and passing eight Annotated
+    parameters per endpoint would hide the wiring the tests need to
+    override in one place.
+    """
+
+    settings: Settings
+    identity: ChatIdentity
+    limiter: ChatRateLimiter
+    session_factory: async_sessionmaker[AsyncSession]
+    pool: LLMPool | None
+    query_embedder: QueryEmbedder | None
+    redis: RedisClient | None
+    storage: StorageClient | None
+
+
+async def get_chat_deps(request: Request) -> ChatDeps:
+    """Resolve the chat bundle from app.state (tests override this).
+
+    Raises the standard 503 DatabaseError when no database is
+    configured — the chat surface is persistence-backed (sessions,
+    messages), so a database-less deployment cannot serve it, unlike
+    the (hypothetically) cache-only read paths.
+    """
+    settings: Settings = request.app.state.settings
+    factory = getattr(request.app.state, "db_session_factory", None)
+    if factory is None:
+        raise DatabaseError(
+            "Chat is unavailable (database not configured).",
+            details={"hint": "set DATABASE_URL"},
+        )
+    identity = resolve_chat_identity(
+        request, pepper_secret=settings.secret_key
+    )
+    return ChatDeps(
+        settings=settings,
+        identity=identity,
+        limiter=get_chat_rate_limiter(request),
+        session_factory=factory,
+        pool=getattr(request.app.state, "llm_pool", None),
+        query_embedder=get_query_embedder(request),
+        redis=getattr(request.app.state, "redis", None),
+        storage=getattr(request.app.state, "storage", None),
+    )
+
+
+def get_chat_rate_limiter(request: Request | None = None) -> ChatRateLimiter:
+    """The app's chat limiter (built lazily once; Redis optional)."""
+    if request is not None:
+        limiter = getattr(request.app.state, "chat_rate_limiter", None)
+        if limiter is not None:
+            return limiter
+    from src.core.rate_limit import ChatRateLimiter as _Limiter
+
+    return _Limiter(
+        get_request_settings(request) if request is not None else get_settings(),
+        redis=getattr(request.app.state, "redis", None)
+        if request is not None
+        else None,
+    )
+
+
+def get_query_embedder(request: Request | None = None) -> QueryEmbedder | None:
+    """The shared query embedder (None when no Gemini credentials)."""
+    if request is None:
+        return None
+    return getattr(request.app.state, "query_embedder", None)
+
+
+def resolve_identity(request: Request) -> ChatIdentity:
+    """Request identity for endpoints that need only the label."""
+    settings: Settings = request.app.state.settings
+    return resolve_chat_identity(request, pepper_secret=settings.secret_key)
+
+
+ChatDepsDep = Annotated[ChatDeps, Depends(get_chat_deps)]
+
+
+# ---------------------------------------------------------------------------
 # Internal endpoints (shared secret, §5)
 # ---------------------------------------------------------------------------
 
@@ -185,6 +279,8 @@ def _secrets_equal(presented: str, expected: str) -> bool:
 
 __all__ = [
     "CacheVersionDep",
+    "ChatDeps",
+    "ChatDepsDep",
     "InternalAuthDep",
     "LocationsRepoDep",
     "PropertiesRepoDep",
@@ -193,6 +289,8 @@ __all__ = [
     "SettingsDep",
     "StatsRepoDep",
     "get_cache_version",
+    "get_chat_deps",
+    "get_query_embedder",
     "get_redis",
     "get_request_settings",
     "get_session",
@@ -201,4 +299,5 @@ __all__ = [
     "make_properties_repo",
     "make_stats_repo",
     "require_internal_secret",
+    "resolve_identity",
 ]

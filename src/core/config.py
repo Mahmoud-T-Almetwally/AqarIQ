@@ -207,6 +207,38 @@ class Settings(BaseSettings):
     rate_limit_messages_per_day: int = 20
 
     # ------------------------------------------------------------------
+    # Chat / agent abuse protection (per user — core/rate_limit.py).
+    # One enthusiastic visitor must not drain the shared LLM budget
+    # (§4: ~150–250 conversations/day ceiling) or the lake's storage:
+    # every chat action a user can repeat carries its own daily cap.
+    # ------------------------------------------------------------------
+    rate_limit_sessions_per_day: int = 5
+    rate_limit_uploads_per_day: int = 10
+    rate_limit_report_downloads_per_day: int = 10
+    # Report *generation* is the expensive action (deep_synthesis chain —
+    # the 20-RPD flagship budgets), so it gets the tightest cap.
+    rate_limit_reports_per_day: int = 3
+
+    # ------------------------------------------------------------------
+    # Agent chat behavior (§4 Layer 2)
+    # ------------------------------------------------------------------
+    # Hard cap on one user message (LLM budget protection; the synthesis
+    # context is trimmed regardless).
+    chat_message_max_length: int = 2000
+    # How many past turns the synthesis prompt carries (token bound for
+    # the 8K-TPM Groq fallback, §4 Layer 4).
+    chat_history_max_messages: int = 12
+    # SSE heartbeat comment interval (keeps proxies from idling out the
+    # stream during slow LLM turns).
+    chat_stream_heartbeat_seconds: float = 15.0
+    # Upper bound on tool executions per message (the graph is linear;
+    # this guards against future loops).
+    agent_max_tool_calls_per_message: int = 4
+    # Survey size cap (§4 survey tool: "a clean state machine with one
+    # extra round-trip" — keep it a tap-through, not a form).
+    agent_survey_max_questions: int = 4
+
+    # ------------------------------------------------------------------
     # Validators
     # ------------------------------------------------------------------
 
@@ -522,6 +554,10 @@ class Settings(BaseSettings):
             "rate_limits": {
                 "messages_per_hour": self.rate_limit_messages_per_hour,
                 "messages_per_day": self.rate_limit_messages_per_day,
+                "sessions_per_day": self.rate_limit_sessions_per_day,
+                "uploads_per_day": self.rate_limit_uploads_per_day,
+                "report_downloads_per_day": self.rate_limit_report_downloads_per_day,
+                "reports_per_day": self.rate_limit_reports_per_day,
             },
         }
 
