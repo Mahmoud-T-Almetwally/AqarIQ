@@ -60,14 +60,16 @@ class TestRevisionChain:
     def test_linear_chain_single_head(self, alembic_config):
         script = ScriptDirectory.from_config(alembic_config)
         heads = script.get_heads()
-        assert heads == ["0005"]
+        assert heads == ["0006"]
         revisions = {
-            rev: script.get_revision(rev) for rev in ("0001", "0002", "0003", "0004")
+            rev: script.get_revision(rev)
+            for rev in ("0001", "0002", "0003", "0004", "0005")
         }
         assert revisions["0001"].down_revision is None
         assert revisions["0002"].down_revision == "0001"
         assert revisions["0003"].down_revision == "0002"
         assert revisions["0004"].down_revision == "0003"
+        assert revisions["0005"].down_revision == "0004"
 
     def test_every_migration_has_downgrade(self, alembic_config):
         script = ScriptDirectory.from_config(alembic_config)

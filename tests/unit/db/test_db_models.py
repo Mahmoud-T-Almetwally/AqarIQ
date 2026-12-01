@@ -16,6 +16,7 @@ from src.db.models import (
     EMBEDDING_DIMENSIONS,
     Base,
     ChatMessage,
+    ChatReport,
     ChatSession,
     Financial,
     Location,
@@ -32,6 +33,7 @@ EXPECTED_TABLES = {
     "market_stats",
     "chat_sessions",
     "chat_messages",
+    "chat_reports",
 }
 
 
@@ -41,13 +43,13 @@ def tables():
 
 
 class TestTableSet:
-    def test_exactly_the_seven_planned_tables(self, tables):
+    def test_exactly_the_planned_tables(self, tables):
         assert set(tables) == EXPECTED_TABLES
 
     def test_models_export_matches_metadata(self):
         for model in (
             Location, Property, ScrapedListing, Financial,
-            MarketStat, ChatSession, ChatMessage,
+            MarketStat, ChatSession, ChatMessage, ChatReport,
         ):
             assert model.__tablename__ in EXPECTED_TABLES
 

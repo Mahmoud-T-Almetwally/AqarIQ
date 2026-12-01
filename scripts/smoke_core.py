@@ -215,6 +215,7 @@ def main() -> None:
     storage_smoke(settings)
     asyncio.run(app_smoke(settings))
     asyncio.run(api_smoke())
+    asyncio.run(chat_smoke())
 
 
 async def api_smoke() -> None:
@@ -346,6 +347,262 @@ async def api_smoke() -> None:
         ok += 1
     print(f"api OK: {ok} offline checks (search, map, facets, detail, "
           f"validation, auth, openapi) against fake repositories")
+
+
+async def chat_smoke() -> None:
+    """The agent chat surface, offline: sessions, SSE turns, quotas.
+
+    Same technique as tests/unit/api/test_chat_api.py — the chat
+    dependency bundle replaced by an in-memory fake (no database, no
+    LLM), which proves the wiring: quota counters, SSE framing, the
+    survey state machine and the download gate all answer without
+    infrastructure.
+    """
+    import uuid as _uuid
+    from datetime import datetime as _dt, timezone as _tz
+    from typing import Any as _Any
+
+    from src.api.deps import ChatDeps, get_chat_deps
+    from src.core.exceptions import NotFoundError as _NotFoundError
+    from src.core.rate_limit import ChatRateLimiter as _Limiter
+    from src.core.security import ChatIdentity as _Identity
+    from src.main import create_app as _create_app
+
+    class _Repo:
+        def __init__(self) -> None:
+            self.sessions: dict[str, dict[_Any, _Any]] = {}
+            self.messages: list[dict[_Any, _Any]] = []
+            self.reports: dict[int, dict[_Any, _Any]] = {}
+            self.mid = 1
+            self.rid = 1
+
+        async def create_session(self, *, user_key, state=None):
+            sid = str(_uuid.uuid4())
+            now = _dt.now(_tz.utc)
+            self.sessions[sid] = {
+                "id": sid, "created_at": now, "last_active_at": now,
+                "user_key": user_key, "state": state,
+            }
+            return dict(self.sessions[sid])
+
+        async def get_session(self, session_id, *, user_key):
+            row = self.sessions.get(str(session_id))
+            if row is None or row["user_key"] not in ("", user_key):
+                raise _NotFoundError("Chat session not found.")
+            return dict(row)
+
+        async def list_sessions(self, *, user_key, limit=20):
+            return [
+                dict(s) for s in self.sessions.values()
+                if s["user_key"] == user_key
+            ][:limit]
+
+        async def add_message(self, session_id, *, role, content,
+                              blocks=None, attached_files=None):
+            mid = self.mid
+            self.mid += 1
+            self.messages.append({
+                "id": mid, "session_id": str(session_id), "role": role,
+                "content": content, "blocks": blocks,
+                "attached_files": attached_files,
+                "created_at": _dt.now(_tz.utc),
+            })
+            return mid
+
+        async def list_messages(self, session_id, *, limit=50,
+                                before_id=None):
+            return [
+                m for m in self.messages
+                if m["session_id"] == str(session_id)
+            ][:limit]
+
+        async def save_state_snapshot(self, session_id, snapshot):
+            row = self.sessions.get(str(session_id))
+            if row is not None:
+                row["state"] = snapshot
+
+        async def count_session_attachments(self, session_id):
+            return sum(
+                len(m.get("attached_files") or [])
+                for m in self.messages
+                if m["session_id"] == str(session_id)
+            )
+
+        async def create_report(self, *, session_id, user_key, title,
+                                markdown, context=None):
+            rid = self.rid
+            self.rid += 1
+            self.reports[rid] = {
+                "id": rid, "session_id": str(session_id),
+                "user_key": user_key, "title": title, "content": markdown,
+                "context": context, "created_at": _dt.now(_tz.utc),
+            }
+            return rid
+
+        async def get_report(self, report_id, *, user_key):
+            row = self.reports.get(report_id)
+            if row is None or row["user_key"] != user_key:
+                raise _NotFoundError("Report not found.")
+            return dict(row)
+
+    class _Factory:
+        def __init__(self, repo):
+            self.repo = repo
+
+        def __call__(self):
+            return self
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return None
+
+    repo = _Repo()
+    settings = Settings(_env_file=None, environment="test")
+    from fakeredis import FakeAsyncRedis as _FakeRedis
+    from src.services.redis_client import make_redis_client as _make_redis
+
+    redis = _make_redis(settings, client=_FakeRedis(decode_responses=True))
+
+    def _deps() -> ChatDeps:
+        return ChatDeps(
+            settings=settings,
+            identity=_Identity("smoke-user", None, None),
+            limiter=_Limiter(settings, redis=redis),
+            session_factory=_Factory(repo),  # type: ignore[arg-type]
+            pool=None,
+            query_embedder=None,
+            redis=redis,
+            storage=None,
+        )
+
+    app = _create_app(settings)
+    app.dependency_overrides[get_chat_deps] = _deps
+    import src.api.chat as _chat_module
+    import src.agent.tools.db_search as _db_search_module
+
+    class _FakeSearchRepo:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def search(self, filters):
+            return (
+                [{
+                    "id": 1, "property_type": "apartment",
+                    "title": "smoke unit", "size_m2": "100",
+                    "bedrooms": 2, "bathrooms": 1,
+                    "price_egp": "1000000", "price_per_m2": "10000",
+                    "image_urls": [], "amenities": [], "listing_count": 1,
+                    "location": {"id": 1, "governorate": "Cairo",
+                                 "city": "New Cairo", "compound": None,
+                                 "name_normalized": "new_cairo"},
+                }],
+                7,
+            )
+
+    _chat_module.ChatRepository = lambda session: repo  # type: ignore[assignment]
+    _db_search_module.PropertiesRepository = _FakeSearchRepo  # type: ignore[assignment]
+
+    from httpx2 import ASGITransport as _ASGI, AsyncClient as _AClient
+
+    transport = _ASGI(app=app)
+    async with _AClient(transport=transport, base_url="http://smoke") as client:
+        ok = 0
+        API = "/api/v1/chat"
+        # empty session, then one with a first message (chitchat turn)
+        r = await client.post(f"{API}/sessions", json={})
+        assert r.status_code == 200
+        sid = r.json()["session"]["id"]
+        ok += 1
+        r = await client.post(
+            f"{API}/sessions", json={"message": "hello"}
+        )
+        assert r.json()["envelope"]["blocks"]
+        ok += 1
+        # a criteria-less search produces a survey; the state machine
+        r = await client.post(
+            f"{API}/sessions",
+            json={"message": "عايز وحدة", "stream": False},
+        )
+        sid2 = r.json()["session"]["id"]
+        info = (await client.get(f"{API}/sessions/{sid2}")).json()
+        assert info["has_pending_survey"] is True
+        ok += 1
+        r = await client.post(
+            f"{API}/sessions/{sid2}/survey",
+            json={"survey_id": "sq_1", "answers": {"budget_max_egp": 5_000_000}},
+        )
+        assert r.status_code == 200
+        ok += 1
+        # SSE: a streamed turn answers the full event sequence
+        r = await client.post(
+            f"{API}/sessions/{sid}/messages",
+            json={"message": "شقق في القاهرة الجديدة", "stream": True},
+        )
+        assert r.status_code == 200
+        names = [
+            line[7:]
+            for line in r.text.splitlines()
+            if line.startswith("event: ")
+        ]
+        assert names[0] == "message_start" and names[-1] == "done"
+        ok += 1
+        # (framing content is asserted by name sequence here; the full
+        # event-payload contract lives in tests/unit/api/test_chat_api.py)
+        # quota visibility (a read)
+        r = await client.get(f"{API}/quota")
+        assert set(r.json()["remaining"]) >= {"messages", "sessions"}
+        ok += 1
+        # rate limit: hour cap trips and answers 429 + Retry-After
+        limited = Settings(
+            _env_file=None, environment="test",
+            rate_limit_messages_per_hour=1, rate_limit_messages_per_day=5,
+        )
+        strict_limiter = _Limiter(limited)
+
+        def _strict_deps() -> ChatDeps:
+            return ChatDeps(
+                settings=limited,
+                identity=_Identity("smoke-strict", None, None),
+                limiter=strict_limiter,
+                session_factory=_Factory(repo),  # type: ignore[arg-type]
+                pool=None,
+                query_embedder=None,
+                redis=None,
+                storage=None,
+            )
+
+        app.dependency_overrides[get_chat_deps] = _strict_deps
+        r = await client.post(f"{API}/sessions", json={})
+        sid3 = r.json()["session"]["id"]
+        r = await client.post(
+            f"{API}/sessions/{sid3}/messages",
+            json={"message": "first", "stream": False},
+        )
+        assert r.status_code == 200
+        r = await client.post(
+            f"{API}/sessions/{sid3}/messages",
+            json={"message": "second", "stream": False},
+        )
+        assert (
+            r.status_code == 429
+            and "Retry-After" in r.headers
+            and r.json()["error"]["code"] == "rate_limited"
+        )
+        ok += 1
+        # report download gate: foreign owner is a 404
+        rid = await repo.create_report(
+            session_id=sid3, user_key="someone-else", title="t", markdown="m"
+        )
+        r = await client.get(f"{API}/reports/{rid}/download")
+        assert r.status_code == 404
+        ok += 1
+    print(
+        f"chat OK: {ok} offline checks (sessions, first-turn, survey "
+        f"state machine, SSE framing, quota read, 429+Retry-After, "
+        f"report ownership) against the fake chat bundle"
+    )
 
 
 if __name__ == "__main__":
