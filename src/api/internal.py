@@ -21,11 +21,13 @@ from fastapi import APIRouter, Request
 from sqlalchemy import text
 
 from src.api.deps import InternalAuthDep
+from src.api.usage import router as usage_router
 from src.core.logging import get_logger
 
 logger = get_logger(__name__)
 
 router = APIRouter(prefix="/internal", tags=["internal"], include_in_schema=False)
+router.include_router(usage_router)
 
 # The deep probe tolerates a cold start but not a dead database: Neon's
 # worst-case wake is ~1.5 s, so anything past this is a real outage.

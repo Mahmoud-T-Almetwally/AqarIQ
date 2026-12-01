@@ -119,13 +119,23 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
     # LLM providers
     # ------------------------------------------------------------------
+    # Multi-account free-tier rotation (Agent-LLM.md): plural settings
+    # take comma-separated lists ("key-a, key-b, …") and multiply every
+    # per-key quota by the number of keys; the singular settings remain
+    # the single-account form and are folded into the same key pool.
     gemini_api_key: SecretStr | None = None
+    gemini_api_keys: Annotated[list[SecretStr], NoDecode] = Field(
+        default_factory=list
+    )
     gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
     gemini_primary_model: str = "gemini-3.5-flash-lite"
     gemini_fallback_model: str = "gemini-3.1-flash-lite"
     gemini_embedding_model: str = "gemini-embedding-2"
 
     groq_api_key: SecretStr | None = None
+    groq_api_keys: Annotated[list[SecretStr], NoDecode] = Field(
+        default_factory=list
+    )
     groq_base_url: str = "https://api.groq.com/openai/v1"
     groq_model: str = "openai/gpt-oss-120b"
     groq_fallback_model: str = "qwen/qwen3.8-27b"  # ETL tier: fresh 8K TPM / 200K TPD bucket
@@ -140,6 +150,46 @@ class Settings(BaseSettings):
     llm_max_retries: int = 2
     # Matryoshka truncation target for pgvector halfvec storage (§4).
     embedding_dimensions: int = 768
+
+    # ------------------------------------------------------------------
+    # Task-tier model chains (Agent-LLM.md routing table). Comma-separated
+    # model ids in failover order; empty = the profile's default chain.
+    # ------------------------------------------------------------------
+    llm_chain_chat_synthesis: Annotated[list[str], NoDecode] = Field(
+        default_factory=list
+    )
+    llm_chain_deep_synthesis: Annotated[list[str], NoDecode] = Field(
+        default_factory=list
+    )
+    llm_chain_etl_extraction: Annotated[list[str], NoDecode] = Field(
+        default_factory=list
+    )
+    llm_chain_guardrail: Annotated[list[str], NoDecode] = Field(
+        default_factory=list
+    )
+    llm_chain_moderation: Annotated[list[str], NoDecode] = Field(
+        default_factory=list
+    )
+    llm_chain_utility_json: Annotated[list[str], NoDecode] = Field(
+        default_factory=list
+    )
+
+    # ------------------------------------------------------------------
+    # LLM usage telemetry (Agent-LLM.md). Counters are in-memory; only
+    # daily quota counters persist to Redis (one blob per flush) so
+    # RPD/TPD admission survives restarts without spending the shared
+    # Upstash command budget on per-request writes.
+    # ------------------------------------------------------------------
+    llm_telemetry_enabled: bool = True
+    llm_telemetry_flush_seconds: int = 600
+    llm_telemetry_max_events: int = 500
+    # Per-dimension distinct-value cap before overflow aggregates under
+    # "(other)" — bounds memory against anonymous-id floods.
+    llm_telemetry_max_dimension_values: int = 256
+    # Local admission control treats limits as this fraction of the
+    # catalog values: in-flight races and estimate drift stay under the
+    # provider's real ceiling; 429 cooldowns close the remainder.
+    llm_admission_safety_factor: float = 0.9
 
     # ------------------------------------------------------------------
     # Tier 1 — Object lake (Neon Object Storage, S3-compatible)
@@ -194,6 +244,57 @@ class Settings(BaseSettings):
             return [origin.strip() for origin in value.split(",") if origin.strip()]
         return value
 
+    @field_validator(
+        "gemini_api_keys",
+        "groq_api_keys",
+        mode="before",
+    )
+    @classmethod
+    def _split_secret_keys(cls, value: Any) -> Any:
+        """Comma-separated env value → list of ``SecretStr``."""
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            return [
+                SecretStr(part.strip())
+                for part in value.split(",")
+                if part.strip()
+            ]
+        return value
+
+    @field_validator(
+        "llm_chain_chat_synthesis",
+        "llm_chain_deep_synthesis",
+        "llm_chain_etl_extraction",
+        "llm_chain_guardrail",
+        "llm_chain_moderation",
+        "llm_chain_utility_json",
+        mode="before",
+    )
+    @classmethod
+    def _split_model_chain(cls, value: Any) -> Any:
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            return [part.strip() for part in value.split(",") if part.strip()]
+        return value
+
+    @field_validator("llm_telemetry_flush_seconds")
+    @classmethod
+    def _check_flush_interval(cls, value: int) -> int:
+        if value < 10:
+            raise ValueError("LLM_TELEMETRY_FLUSH_SECONDS must be >= 10")
+        return value
+
+    @field_validator("llm_admission_safety_factor")
+    @classmethod
+    def _check_safety_factor(cls, value: float) -> float:
+        if not 0.0 < value <= 1.0:
+            raise ValueError(
+                "LLM_ADMISSION_SAFETY_FACTOR must be in (0, 1]"
+            )
+        return value
+
     @field_validator("database_url", "redis_url")
     @classmethod
     def _check_url_scheme(cls, value: Any, info: Any) -> Any:
@@ -224,8 +325,8 @@ class Settings(BaseSettings):
             "DATABASE_URL": bool(self.database_url),
             "REDIS_URL": bool(self.redis_url),
             "AMQP_URL (or CLOUDAMQP_URL)": self._amqp_url_value() is not None,
-            "GEMINI_API_KEY": self._secret_set(self.gemini_api_key),
-            "GROQ_API_KEY": self._secret_set(self.groq_api_key),
+            "GEMINI_API_KEY (or GEMINI_API_KEYS)": bool(self.gemini_key_values),
+            "GROQ_API_KEY (or GROQ_API_KEYS)": bool(self.groq_key_values),
             "SR_API_KEY": self._secret_set(self.sr_api_key),
             "SR_BASE_URL": bool(self.sr_base_url),
             "S3_ENDPOINT_URL": bool(self.s3_endpoint_url),
@@ -279,6 +380,31 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
     # Derived values
     # ------------------------------------------------------------------
+
+    @property
+    def gemini_key_values(self) -> list[str]:
+        """All Gemini credentials: plural list first, then the singular
+        key, de-duplicated — the key pool the ring rotates over."""
+        values: list[str] = []
+        for secret in (*self.gemini_api_keys, self.gemini_api_key):
+            if secret is None:
+                continue
+            value = secret.get_secret_value().strip()
+            if value and value not in values:
+                values.append(value)
+        return values
+
+    @property
+    def groq_key_values(self) -> list[str]:
+        """All Groq credentials (plural + singular, de-duplicated)."""
+        values: list[str] = []
+        for secret in (*self.groq_api_keys, self.groq_api_key):
+            if secret is None:
+                continue
+            value = secret.get_secret_value().strip()
+            if value and value not in values:
+                values.append(value)
+        return values
 
     @property
     def is_production(self) -> bool:
@@ -368,15 +494,21 @@ class Settings(BaseSettings):
                 "depth_alert_at": self.queue_depth_alert_threshold,
             },
             "llm": {
-                "gemini": self._secret_set(self.gemini_api_key),
-                "groq": self._secret_set(self.groq_api_key),
+                "gemini": bool(self.gemini_key_values),
+                "groq": bool(self.groq_key_values),
                 "sr_router": self._secret_set(self.sr_api_key),
+                "gemini_keys": len(self.gemini_key_values),
+                "groq_keys": len(self.groq_key_values),
                 "chat_chain": [
                     self.gemini_primary_model,
                     self.gemini_fallback_model,
                     f"groq/{self.groq_model}",
                 ],
                 "embedding_dimensions": self.embedding_dimensions,
+                "telemetry": {
+                    "enabled": self.llm_telemetry_enabled,
+                    "flush_seconds": self.llm_telemetry_flush_seconds,
+                },
             },
             "storage": {
                 "configured": bool(

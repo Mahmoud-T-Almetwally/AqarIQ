@@ -1,8 +1,8 @@
 """Async client for OpenAI-compatible LLM APIs (Gemini, Groq, vLLM-SR).
 
 All three providers in this stack (Project-Description §4) expose
-OpenAI-compatible ``/chat/completions`` endpoints, so one client covers the
-chat failover chain and the intent router:
+OpenAI-compatible ``/chat/completions`` endpoints, so one client covers
+the chat failover chain and the intent router:
 
 * ``gemini`` — synthesis primary, then fallback model;
 * ``groq``   — second fallback and ETL feature extraction;
@@ -12,13 +12,31 @@ Non-goals: streaming and tool calling are not needed yet and stay
 unimplemented (``stream=False`` requests only). Embeddings arrive with the
 ETL phase as a separate method.
 
+Two auth modes, set at construction:
+
+* **single key** (``api_key``) — the original behavior: one credential,
+  one quota entry (``quota_key`` or the provider name) checked
+  pre-call and updated from response headers;
+* **key ring** (``key_ring``, from :mod:`src.agent.llm.keys`) — several
+  accounts per provider: every attempt acquires the least-utilized
+  admissible key (quota-aware rotation), a 429 rotates to the next key
+  instead of failing the call, and a 401/403 disables that key for an
+  hour while the ring carries on. Per-(key, model) quota state comes
+  from the ring; the failover pool owns *cross-model* ordering.
+
+An optional ``tracker`` (:mod:`src.agent.llm.telemetry`) records every
+provider round-trip (status, latency-side usage, key alias) along the
+dashboard dimensions; recording is passive and never changes behavior.
+
 Failure policy (per call, on top of the pool's cross-provider failover):
 
 * rate-limited (429 or tracked quota exhausted) → fail **fast** with
   :class:`~src.core.exceptions.LLMRateLimitError` carrying ``retry_after``
   — never burn retries or another provider's budget on a known-exhausted
   one; the quota tracker (:mod:`src.services.rate_limit`) arms a cooldown
-  from the response's ``Retry-After`` / reset headers;
+  from the response's ``Retry-After`` / reset headers. Ring mode adds one
+  exception: when another key can still admit the request, the 429
+  rotates keys immediately (no sleep, no extra budget spent);
 * timeout / connection error → retried up to ``llm_max_retries`` with
   exponential backoff, then :class:`LLMTimeoutError` / :class:`LLMError`;
 * 401/403 → :class:`LLMAuthError` immediately (retrying cannot fix a key);
@@ -35,7 +53,7 @@ import asyncio
 import json
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx2
 
@@ -56,11 +74,36 @@ from src.services.rate_limit import (
     parse_retry_after,
 )
 
+if TYPE_CHECKING:  # agent-layer types, imported only for annotations
+    from src.agent.llm.keys import KeyLease, KeyRing, KeyRingSet
+    from src.agent.llm.telemetry import CallContext, UsageTracker
+
 logger = get_logger(__name__)
 
 _RETRYABLE_STATUS = {408, 500, 502, 503, 504}
 _BACKOFF_BASE_SECONDS = 1.5
 _CHAT_COMPLETIONS_PATH = "/chat/completions"
+
+# Attempt statuses reported to the telemetry tracker.
+_STATUS_OK = "ok"
+_STATUS_RATE_LIMITED = "rate_limited"
+_STATUS_TIMEOUT = "timeout"
+_STATUS_AUTH_ERROR = "auth_error"
+_STATUS_ERROR = "error"
+
+
+def estimate_request_tokens(
+    messages: list[dict[str, str]], max_tokens: int | None
+) -> int:
+    """Rough token estimate for TPM/TPD admission control.
+
+    ~3 characters per token — deliberately conservative for
+    Arabic-heavy prompts (Arabic tokenizes denser than English) — plus
+    the completion cap when the caller sets one, else a small default.
+    Estimates only gate admission; real usage settles afterwards.
+    """
+    chars = sum(len(str(message.get("content", ""))) for message in messages)
+    return chars // 3 + 16 + (max_tokens if max_tokens else 256)
 
 
 @dataclass(frozen=True)
@@ -72,6 +115,10 @@ class LLMResponse:
     provider: str
     finish_reason: str | None = None
     usage: dict[str, int] | None = None
+    # Key alias that served the request (ring mode; None when a single
+    # key is configured) and how many HTTP attempts the call took.
+    key: str | None = None
+    attempts: int = 1
 
     def json(self) -> Any:
         """Parse ``content`` as JSON, raising on garbage.
@@ -114,7 +161,9 @@ class LLMClient:
     Requests go to the absolute ``{base_url}/chat/completions`` URL with
     per-request auth headers, so several clients can safely share one
     ``httpx2.AsyncClient`` (connection pool) while keeping their own host
-    and API key.
+    and API key. In ring mode the ``Authorization`` header is built per
+    attempt from the acquired key, which is what makes rotation safe on
+    a shared connection pool.
     """
 
     def __init__(
@@ -122,30 +171,41 @@ class LLMClient:
         *,
         provider: str,
         base_url: str,
-        api_key: str,
         default_model: str,
         settings: Settings,
+        api_key: str | None = None,
         registry: RateLimitRegistry | None = None,
         http_client: httpx2.AsyncClient | None = None,
         quota_key: str | None = None,
+        key_ring: KeyRing | None = None,
+        tracker: UsageTracker | None = None,
     ) -> None:
         if not base_url or not base_url.startswith(("http://", "https://")):
             raise ConfigurationError(
                 f"{provider} base URL is not configured",
                 details={"provider": provider, "base_url": base_url},
             )
+        if key_ring is None and not (api_key and api_key.strip()):
+            raise ConfigurationError(
+                f"{provider} API key is not configured",
+                details={"provider": provider, "missing": [f"{provider.upper()}_API_KEY"]},
+            )
         self.provider = provider
         self.base_url = base_url.rstrip("/")
         self.default_model = default_model
         self.settings = settings
+        self._key_ring = key_ring
+        self._tracker = tracker
         self.registry = registry or get_rate_limit_registry()
         # Quota tracking is keyed per model, not per provider: Groq's
         # free-tier limits (RPM/TPM/TPD) are per model, so a daily-exhausted
         # primary must not fail-fast a fresh fallback on the same key.
+        # In ring mode the per-(key, model) entries owned by the ring are
+        # authoritative instead; this one stays for single-key mode.
         self.quota: ProviderQuota = self.registry.get(quota_key or provider)
         self._url = f"{self.base_url}{_CHAT_COMPLETIONS_PATH}"
         self._auth_headers = {
-            "Authorization": f"Bearer {api_key}",
+            "Authorization": f"Bearer {api_key}" if api_key else "",
             "Content-Type": "application/json",
         }
         self._owns_client = http_client is None
@@ -169,6 +229,7 @@ class LLMClient:
         temperature: float = 0.0,
         max_tokens: int | None = None,
         response_json: bool = False,
+        context: CallContext | None = None,
     ) -> LLMResponse:
         """Run one chat completion.
 
@@ -179,6 +240,8 @@ class LLMClient:
             max_tokens: Cap the answer length (free-tier TPM protection).
             response_json: Ask for guaranteed JSON (``response_format``) —
                 providers pass it through or ignore it; parse either way.
+            context: Telemetry attribution (task/tool/user/device) for
+                the per-attempt usage records.
         """
         resolved_model = model or self.default_model
         payload: dict[str, Any] = {
@@ -192,19 +255,45 @@ class LLMClient:
         if response_json:
             payload["response_format"] = {"type": "json_object"}
 
-        # Fail fast when this provider is known-exhausted — the pool should
-        # have routed elsewhere; reaching here means every option is spent.
-        self._ensure_available()
-
+        est_tokens = (
+            estimate_request_tokens(messages, max_tokens)
+            if self._key_ring is not None
+            else 0
+        )
+        attempts = 0
         max_retries = self.settings.llm_max_retries
         for attempt in range(max_retries + 1):
             final_attempt = attempt >= max_retries
+
+            # ── acquire credentials for this attempt ───────────────────
+            lease: KeyLease | None = None
+            auth_headers = self._auth_headers
+            if self._key_ring is not None:
+                # Raises LLMRateLimitError (with the earliest reset as
+                # retry_after) when every key is spent or cooling for
+                # this model — the same fail-fast contract as the
+                # single-key path, so the pool treats both uniformly.
+                lease = self._key_ring.acquire(resolved_model, est_tokens)
+                auth_headers = {
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {lease.key.value}",
+                }
+            else:
+                # Fail fast when this provider is known-exhausted — the
+                # pool should have routed elsewhere; reaching here means
+                # every option is spent.
+                self._ensure_available()
+            attempts += 1
+
             try:
                 response = await self._client.post(
-                    self._url, json=payload, headers=self._auth_headers
+                    self._url, json=payload, headers=auth_headers
                 )
             except httpx2.TimeoutException as error:
                 if final_attempt:
+                    self._record_attempt(
+                        context, resolved_model, lease, _STATUS_TIMEOUT
+                    )
                     raise LLMTimeoutError(
                         f"{self.provider} timed out after "
                         f"{max_retries + 1} attempts",
@@ -223,6 +312,9 @@ class LLMClient:
                 continue
             except httpx2.HTTPError as error:
                 if final_attempt:
+                    self._record_attempt(
+                        context, resolved_model, lease, _STATUS_ERROR
+                    )
                     raise LLMError(
                         f"{self.provider} unreachable: {error}",
                         details={
@@ -240,30 +332,112 @@ class LLMClient:
                 continue
 
             if response.status_code == 200:
-                self.quota.update_from_headers(response.headers)
-                return self._parse_success(response, resolved_model)
-
-            failure = self._on_error_response(response, resolved_model)
-            if failure is not None:
-                raise failure
-            if final_attempt:
-                raise LLMError(
-                    f"{self.provider} returned {response.status_code} "
-                    f"after {max_retries + 1} attempts",
-                    details={
-                        "provider": self.provider,
-                        "model": resolved_model,
-                        "status": response.status_code,
-                    },
+                quota = lease.quota if lease is not None else self.quota
+                quota.update_from_headers(response.headers)
+                parsed = self._parse_success(
+                    response,
+                    resolved_model,
+                    key=lease.key.alias if lease is not None else None,
+                    attempts=attempts,
                 )
-            logger.warning(
-                "llm.status_retry",
-                provider=self.provider,
-                model=resolved_model,
-                status=response.status_code,
-                attempt=attempt + 1,
+                tokens_in, tokens_out = _usage_tokens(parsed.usage)
+                if lease is not None and self._key_ring is not None:
+                    self._key_ring.settle(lease, tokens_in, tokens_out)
+                self._record_attempt(
+                    context,
+                    resolved_model,
+                    lease,
+                    _STATUS_OK,
+                    tokens_in=tokens_in,
+                    tokens_out=tokens_out,
+                )
+                return parsed
+
+            # ── non-200 handling ────────────────────────────────────────
+            status = response.status_code
+            if status == 429:
+                retry_after = parse_retry_after(response.headers.get("retry-after"))
+                quota = lease.quota if lease is not None else self.quota
+                quota.mark_exhausted(retry_after)
+                self._record_attempt(
+                    context, resolved_model, lease, _STATUS_RATE_LIMITED
+                )
+                if lease is not None and not final_attempt:
+                    # Another key may still admit this request — rotate
+                    # immediately (no sleep: a different budget, not a
+                    # retry of the same one). The next acquire raises
+                    # KeyRingExhausted → LLMRateLimitError when nothing
+                    # is left, so no extra requests are ever spent.
+                    logger.warning(
+                        "llm.rate_limit_rotate",
+                        provider=self.provider,
+                        model=resolved_model,
+                        key=lease.key.alias,
+                        attempt=attempt + 1,
+                    )
+                    continue
+                effective_wait = (
+                    retry_after
+                    if retry_after is not None
+                    else quota.seconds_until_reset()
+                )
+                raise LLMRateLimitError(
+                    f"{self.provider} rate limit hit",
+                    retry_after=(
+                        max(1, math.ceil(effective_wait))
+                        if effective_wait is not None and effective_wait > 0
+                        else None
+                    ),
+                )
+            if status in (401, 403):
+                self._record_attempt(
+                    context, resolved_model, lease, _STATUS_AUTH_ERROR
+                )
+                if lease is not None and self._key_ring is not None and not final_attempt:
+                    # One bad credential must not take the provider down:
+                    # disable this key (provider-wide, an hour) and let
+                    # the next attempt pick a healthy one.
+                    self._key_ring.mark_key_failed(lease)
+                    continue
+                raise LLMAuthError(
+                    f"{self.provider} rejected the API key",
+                    details={"provider": self.provider, "status": status},
+                )
+            if status in _RETRYABLE_STATUS:
+                self._record_attempt(
+                    context, resolved_model, lease, _STATUS_ERROR
+                )
+                if final_attempt:
+                    raise LLMError(
+                        f"{self.provider} returned {status} "
+                        f"after {max_retries + 1} attempts",
+                        details={
+                            "provider": self.provider,
+                            "model": resolved_model,
+                            "status": status,
+                        },
+                    )
+                logger.warning(
+                    "llm.status_retry",
+                    provider=self.provider,
+                    model=resolved_model,
+                    status=status,
+                    attempt=attempt + 1,
+                )
+                await asyncio.sleep(_BACKOFF_BASE_SECONDS**attempt)
+                continue
+
+            # Terminal, non-retryable status (404 model gone, 400 bad
+            # request, …): no key rotation can fix a model-level problem.
+            self._record_attempt(context, resolved_model, lease, _STATUS_ERROR)
+            raise LLMError(
+                f"{self.provider} returned {status}",
+                details={
+                    "provider": self.provider,
+                    "model": resolved_model,
+                    "status": status,
+                },
             )
-            await asyncio.sleep(_BACKOFF_BASE_SECONDS**attempt)
 
         raise LLMError(  # unreachable; for the type checker
             f"{self.provider} exhausted its retry budget",
@@ -274,6 +448,29 @@ class LLMClient:
     # Internals
     # ------------------------------------------------------------------
 
+    def _record_attempt(
+        self,
+        context: CallContext | None,
+        model: str,
+        lease: KeyLease | None,
+        status: str,
+        *,
+        tokens_in: int = 0,
+        tokens_out: int = 0,
+    ) -> None:
+        """Feed one provider round-trip to the usage tracker, if attached."""
+        if self._tracker is None:
+            return
+        self._tracker.record_attempt(
+            context,
+            provider=self.provider,
+            model=model,
+            key=lease.key.alias if lease is not None else None,
+            status=status,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
+        )
+
     def _ensure_available(self) -> None:
         if not self.quota.available:
             reset = self.quota.seconds_until_reset()
@@ -282,45 +479,13 @@ class LLMClient:
                 retry_after=max(1, math.ceil(reset)) if reset and reset > 0 else None,
             )
 
-    def _on_error_response(
-        self, response: httpx2.Response, model: str
-    ) -> LLMError | None:
-        """Map a non-200 response. ``None`` means "retryable status"."""
-        status = response.status_code
-        if status == 429:
-            retry_after = parse_retry_after(response.headers.get("retry-after"))
-            self.quota.mark_exhausted(retry_after)
-            effective_wait = (
-                retry_after
-                if retry_after is not None
-                else self.quota.seconds_until_reset()
-            )
-            return LLMRateLimitError(
-                f"{self.provider} rate limit hit",
-                retry_after=(
-                    max(1, math.ceil(effective_wait))
-                    if effective_wait is not None and effective_wait > 0
-                    else None
-                ),
-            )
-        if status in (401, 403):
-            return LLMAuthError(
-                f"{self.provider} rejected the API key",
-                details={"provider": self.provider, "status": status},
-            )
-        if status in _RETRYABLE_STATUS:
-            return None
-        return LLMError(
-            f"{self.provider} returned {status}",
-            details={
-                "provider": self.provider,
-                "model": model,
-                "status": status,
-            },
-        )
-
     def _parse_success(
-        self, response: httpx2.Response, model: str
+        self,
+        response: httpx2.Response,
+        model: str,
+        *,
+        key: str | None = None,
+        attempts: int = 1,
     ) -> LLMResponse:
         try:
             data = response.json()
@@ -352,12 +517,24 @@ class LLMClient:
             provider=self.provider,
             finish_reason=data["choices"][0].get("finish_reason"),
             usage={
-                key: value
-                for key, value in (usage or {}).items()
+                key_: value
+                for key_, value in (usage or {}).items()
                 if isinstance(value, int)
             }
             or None,
+            key=key,
+            attempts=attempts,
         )
+
+
+def _usage_tokens(usage: dict[str, int] | None) -> tuple[int, int]:
+    """(prompt_tokens, completion_tokens) from an OpenAI usage block."""
+    if not usage:
+        return 0, 0
+    return (
+        int(usage.get("prompt_tokens", 0) or 0),
+        int(usage.get("completion_tokens", 0) or 0),
+    )
 
 
 def make_llm_clients(
@@ -365,6 +542,8 @@ def make_llm_clients(
     *,
     registry: RateLimitRegistry | None = None,
     http_client: httpx2.AsyncClient | None = None,
+    key_rings: KeyRingSet | None = None,
+    tracker: UsageTracker | None = None,
 ) -> dict[str, LLMClient]:
     """Build the gemini / groq / sr clients from settings.
 
@@ -372,7 +551,20 @@ def make_llm_clients(
     startup fails loudly instead of at first call. An optional shared
     ``http_client`` reuses one connection pool across providers; each client
     still targets its own host with its own key.
+
+    Key handling: when plural key settings are present
+    (``GEMINI_API_KEYS`` / ``GROQ_API_KEYS``) the gemini/groq clients are
+    built in **ring mode** — every call rotates across the configured
+    accounts with per-(key, model) quota admission — and a ring passed via
+    ``key_rings`` (shared cooldown state) takes precedence over a fresh
+    one. Otherwise the singular key settings are required, exactly as
+    before. ``tracker``, when given, attaches usage telemetry to every
+    provider round-trip.
     """
+    # Imported here (not at module top) so that importing this module
+    # never triggers the agent package import chain — services must stay
+    # importable from anywhere without cycles.
+    from src.agent.llm.keys import KeyRingSet
 
     def _required(field_name: str, *, kind: str = "key") -> str:
         value: object = getattr(settings, field_name)
@@ -385,21 +577,36 @@ def make_llm_clients(
             )
         return value.strip()
 
+    rings = key_rings if key_rings is not None else KeyRingSet.from_settings(
+        settings, tracker=tracker
+    )
+    gemini_ring = rings.get("gemini") if rings else None
+    groq_ring = rings.get("groq") if rings else None
+    use_gemini_ring = gemini_ring is not None and gemini_ring.size > 0
+    use_groq_ring = groq_ring is not None and groq_ring.size > 0
+
     specs = {
         "gemini": (
             settings.gemini_base_url,
-            _required("gemini_api_key"),
+            None
+            if use_gemini_ring
+            else _required("gemini_api_key"),
             settings.gemini_primary_model,
+            gemini_ring if use_gemini_ring else None,
         ),
         "groq": (
             settings.groq_base_url,
-            _required("groq_api_key"),
+            None
+            if use_groq_ring
+            else _required("groq_api_key"),
             settings.groq_model,
+            groq_ring if use_groq_ring else None,
         ),
         "sr": (
             _required("sr_base_url", kind="url"),
             _required("sr_api_key"),
             settings.sr_router_model,
+            None,  # single-key by design (§4: one key, one budget)
         ),
     }
     return {
@@ -411,6 +618,8 @@ def make_llm_clients(
             settings=settings,
             registry=registry,
             http_client=http_client,
+            key_ring=ring,
+            tracker=tracker,
         )
-        for provider, (base_url, api_key, default_model) in specs.items()
+        for provider, (base_url, api_key, default_model, ring) in specs.items()
     }

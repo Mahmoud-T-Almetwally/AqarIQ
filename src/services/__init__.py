@@ -11,7 +11,10 @@ settings at startup and closes them on shutdown::
 
 Rate-limit awareness (:mod:`src.services.rate_limit`) is threaded through
 the LLM clients via a shared registry so the failover pool can skip
-exhausted providers without spending a request to find out.
+exhausted providers without spending a request to find out. The agent
+layer adds multi-account key rings on top (``src/agent/llm/keys.py``):
+clients built with a ring rotate credentials per request with per-(key,
+model) quota admission — see ``Agent-LLM.md``.
 """
 
 from src.services.llm_client import LLMClient, LLMResponse, make_llm_clients

@@ -21,7 +21,10 @@ State contract (later phases read these from API dependencies):
 * ``app.state.settings`` — the resolved :class:`Settings`;
 * ``app.state.redis`` — :class:`RedisClient` or ``None`` (no URL);
 * ``app.state.db_engine`` — :class:`AsyncEngine` or ``None``;
-* ``app.state.db_session_factory`` — ``async_sessionmaker`` or ``None``.
+* ``app.state.db_session_factory`` — ``async_sessionmaker`` or ``None``;
+* ``app.state.llm_tracker`` — :class:`UsageTracker` (always present);
+* ``app.state.llm_rings`` — :class:`KeyRingSet` (always present);
+* ``app.state.llm_pool`` — :class:`LLMPool` or ``None`` (no credentials).
 """
 
 from __future__ import annotations
@@ -33,6 +36,8 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from src.agent.llm.pool import LLMStack, make_llm_stack
+from src.agent.llm.telemetry import RedisUsageStore, telemetry_flush_loop
 from src.api.internal import router as internal_router
 from src.api.router import api_router
 from src.core.config import Settings, get_settings
@@ -69,6 +74,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     * *environmental failures* (Neon asleep, Upstash blip, cold-start
       race) only log — the platform expects to run degraded, and
       ``/health`` must stay 200 so keep-alive keeps the service warm.
+
+    The LLM stack (tracker + key rings + failover pool, Agent-LLM.md)
+    boots unconditionally — telemetry and rings work without any
+    provider credentials — while Redis, when configured, restores the
+    persisted daily quota counters and receives a flush every
+    ``llm_telemetry_flush_seconds`` plus one final flush on shutdown.
     """
     settings: Settings = app.state.settings
     logger.info(
@@ -111,12 +122,57 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.db_engine = db_engine
     app.state.db_session_factory = db_session_factory
 
+    # ── LLM stack: tracker, key rings, failover pool (Agent-LLM.md) ──
+    # Boots without credentials (telemetry/rings still serve the usage
+    # API); missing providers are a warning, not a boot failure — the
+    # same graceful-degradation posture as the infrastructure above.
+    # llm_telemetry_enabled gates only the Redis persistence below.
+    stack: LLMStack | None = None
+    flush_task: asyncio.Task[None] | None = None
+    usage_store: RedisUsageStore | None = None
+    stack = make_llm_stack(settings)
+    app.state.llm_tracker = stack.tracker
+    app.state.llm_rings = stack.rings
+    app.state.llm_pool = stack.pool
+    if redis_client is not None and settings.llm_telemetry_enabled:
+        usage_store = RedisUsageStore(redis_client)
+        restored = await usage_store.restore(stack.tracker)
+        if restored:
+            logger.info("app.llm_usage_restored", entries=restored)
+        flush_task = asyncio.create_task(
+            telemetry_flush_loop(
+                usage_store,
+                stack.tracker,
+                settings.llm_telemetry_flush_seconds,
+            )
+        )
+        logger.info(
+            "app.llm_telemetry_flush_loop_started",
+            interval_seconds=settings.llm_telemetry_flush_seconds,
+        )
+
     # §3: the in-process RabbitMQ consumer (etl/consumer.py) starts
     # here in the ETL phase, after Redis and DB are wired.
 
     yield
 
     # ── Shutdown: reverse startup order ────────────────────────────────
+    if flush_task is not None:
+        flush_task.cancel()
+        await asyncio.gather(flush_task, return_exceptions=True)
+    if usage_store is not None and stack is not None:
+        # Final flush so a graceful deploy keeps the day counters exact
+        # up to the second; degrades silently when Redis is already gone.
+        try:
+            await usage_store.flush(stack.tracker)
+        except Exception as error:  # noqa: BLE001 - shutdown must proceed
+            logger.warning("app.llm_usage_flush_failed", error=str(error))
+    if stack is not None:
+        await stack.aclose()
+    app.state.llm_tracker = None
+    app.state.llm_rings = None
+    app.state.llm_pool = None
+
     if db_engine is not None:
         await dispose_engine(db_engine)
         logger.info("app.db_disposed")
