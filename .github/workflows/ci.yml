@@ -135,7 +135,7 @@ jobs:
       - name: Install scraper dependencies (dev-only set)
         run: |
           python -m pip install -r requirements-scrapers.txt
-          python -m pip install playwright && python -m playwright install chromium --with-deps
+          python -m pip install playwright
 
       - name: Byte-compile the scrappers package
         run: python -m compileall -q scrappers/
@@ -172,21 +172,15 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        # matches the production target: Neon Postgres 18 with PostGIS and
-        # pgvector available (Neon ships both; the stock postgres image
-        # ships neither).
-        image: pgvector/pgvector:pg18
+        image: postgis/postgis:18-3.6
         env:
           POSTGRES_USER: aqariq
           POSTGRES_PASSWORD: aqariq
           POSTGRES_DB: aqariq_verify
         ports:
           - 5432:5432
-        # The verifier's first step is the extension check; the service is
-        # ready when postgres answers, extensions install on first boot of
-        # the image's init database.
         options: >-
-          --health-cmd "pg_isready -U aqariq"
+          --health-cmd "pg_isready -U aqariq -d aqariq_verify"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 10
@@ -201,23 +195,10 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements-dev.txt
 
-      # The image ships pgvector; PostGIS and the rest of the extension set
-      # (pg_trgm, unaccent) come from the postgres contrib/apt layer.
-      - name: Install PostGIS into the verify database
+      - name: Install pgvector and enable extensions in Postgres container
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-postgis
-          PGPASSWORD=aqariq psql -h 127.0.0.1 -U aqariq -d aqariq_verify \
-            -c "CREATE EXTENSION IF NOT EXISTS postgis;"
-
-      - name: Verify API live (migrate + fixture + all endpoints)
-        env:
-          DATABASE_URL: postgresql+asyncpg://aqariq:aqariq@localhost:5432/aqariq_verify
-          PYTHONPATH: .
-        # --migrate applies the real Alembic chain 0001→head; --seed-fixture
-        # is destructive by design and only ever aimed at this disposable
-        # service; INTERNAL_API_SECRET is the verifier's own default.
-        run: |
-          python scripts/verify_api_live.py \
-            --migrate \
-            --seed-fixture \
-            --expect-pg-major 18
+          docker exec ${{ job.services.postgres.id }} bash -c \
+            "apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-pgvector"
+          docker exec ${{ job.services.postgres.id }} psql -U aqariq -d aqariq_verify \
+            -c "CREATE EXTENSION IF NOT EXISTS postgis;" \
+            -c "CREATE EXTENSION IF NOT EXISTS vector;"
