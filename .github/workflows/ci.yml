@@ -1,4 +1,4 @@
-# CI for AqarIQ — static checks + unit tests only.
+# CI for AqarIQ — static checks, unit tests, and a live-verify tier.
 #
 # Design note (demo-only pivot): AqarIQ currently runs as a demo. The hosted
 # GitHub runners use datacenter IPs that the scraped portals (PropertyFinder,
@@ -7,13 +7,22 @@
 # intentionally contains NO scraping, queue-drain or keepalive jobs:
 #
 #   * scraping + ETL run locally on the developer machine; their outputs are
-#     seeded, never fetched from runners;
-#   * everything here is offline: unit tests run on SQLite/fakes (aiosqlite,
-#     fakeredis, injected connections, boto3 Stubber), mypy and ruff are
-#     static, and scripts/smoke_core.py renders the Alembic chain offline;
-#   * if a live integration tier is added later (dockerized Postgres+pgvector,
-#     RabbitMQ, Redis), add it as a separate job — do not reintroduce scraper
-#     jobs, they will only ever see blocked IPs.
+#     seeded, never fetched from runners. `scrappers/` stays in the repo as
+#     a development artifact (its dependencies live in
+#     requirements-scrapers.txt, never installed here) — CI only keeps it
+#     import-clean (see the scrapers job) so the artifact cannot rot;
+#   * unit tests run on SQLite/fakes (aiosqlite, fakeredis, injected
+#     connections, boto3 Stubber), mypy and ruff are static, and
+#     scripts/smoke_core.py renders the Alembic chain offline;
+#   * the live-verify job (scripts/verify_api_live.py) closes the gap the
+#     offline tier cannot see: it boots a disposable Postgres 18 service
+#     (PostGIS + pgvector via the postgis/pgvector image), applies the real
+#     Alembic chain, loads the small destructive fixture (--seed-fixture,
+#     scratch database only), and runs every endpoint against the real
+#     FastAPI app with SQL-computed expectations. This is the tier that
+#     catches Postgres-specific behavior (full-text tokenization, JSONB
+#     containment, PostGIS, HNSW, percentile_cont) the sqlite tests cannot;
+#   * do NOT reintroduce scraper jobs — they will only ever see blocked IPs.
 #
 # Tool versions are pinned to match requirements-dev.txt so a local
 # `pip install -r requirements-dev.txt` reproduces CI exactly.
@@ -99,3 +108,116 @@ jobs:
         env:
           PYTHONPATH: .
         run: python scripts/smoke_core.py
+
+  # ---------------------------------------------------------------------------
+  # scrapers — keep the development artifact import-clean.
+  #
+  # scrappers/ is never deployed and its dependencies (Scrapy, Playwright,
+  # a Chromium build) are deliberately NOT installed with the service. The
+  # artifact still needs a heartbeat: this job installs only
+  # requirements-scrapers.txt and byte-compiles the package, so a Python
+  # syntax error or an import that vanished from the pinned scrapy version
+  # fails here instead of surfacing months later on the developer machine
+  # that regenerates the dataset.
+  # ---------------------------------------------------------------------------
+  scrapers:
+    name: Scrapers (dev artifact, syntax gate)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install scraper dependencies (dev-only set)
+        run: |
+          python -m pip install -r requirements-scrapers.txt
+          python -m pip install playwright && python -m playwright install chromium --with-deps
+
+      - name: Byte-compile the scrappers package
+        run: python -m compileall -q scrappers/
+
+      - name: Import-clean check (settings, items, pipelines, middlewares)
+        working-directory: scrappers
+        run: |
+          python - <<'EOF'
+          import importlib, sys
+          sys.path.insert(0, ".")
+          # Import the modules that wire the project together; the spiders
+          # themselves only load via Scrapy's crawler process.
+          for module in ("rea.settings", "rea.items", "rea.pipelines",
+                         "rea.middlewares", "rea.utils", "rea.checkpoint",
+                         "rea.dedup"):
+              importlib.import_module(module)
+              print(f"ok: {module}")
+          EOF
+
+  # ---------------------------------------------------------------------------
+  # live-verify — the real-stack tier (scripts/verify_api_live.py).
+  #
+  # The unit suite runs on sqlite/fakes by design (free tier, no services);
+  # that is exactly why the audit found C2 (Decimal serialization) and the
+  # Postgres-only behaviors could regress silently. This job runs the
+  # repository's own live verifier against a disposable Postgres 18 +
+  # PostGIS + pgvector service: real migrations, real fixture, real FastAPI
+  # app, expectations computed from SQL — never seeded from secrets, and it
+  # never touches the production Neon database (DATABASE_URL is not passed).
+  # ---------------------------------------------------------------------------
+  live-verify:
+    name: Live verify (Postgres 18 + PostGIS + pgvector)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        # matches the production target: Neon Postgres 18 with PostGIS and
+        # pgvector available (Neon ships both; the stock postgres image
+        # ships neither).
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: aqariq
+          POSTGRES_PASSWORD: aqariq
+          POSTGRES_DB: aqariq_verify
+        ports:
+          - 5432:5432
+        # The verifier's first step is the extension check; the service is
+        # ready when postgres answers, extensions install on first boot of
+        # the image's init database.
+        options: >-
+          --health-cmd "pg_isready -U aqariq"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements-dev.txt
+
+      # The image ships pgvector; PostGIS and the rest of the extension set
+      # (pg_trgm, unaccent) come from the postgres contrib/apt layer.
+      - name: Install PostGIS into the verify database
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-postgis
+          PGPASSWORD=aqariq psql -h 127.0.0.1 -U aqariq -d aqariq_verify \
+            -c "CREATE EXTENSION IF NOT EXISTS postgis;"
+
+      - name: Verify API live (migrate + fixture + all endpoints)
+        env:
+          DATABASE_URL: postgresql+asyncpg://aqariq:aqariq@localhost:5432/aqariq_verify
+          PYTHONPATH: .
+        # --migrate applies the real Alembic chain 0001→head; --seed-fixture
+        # is destructive by design and only ever aimed at this disposable
+        # service; INTERNAL_API_SECRET is the verifier's own default.
+        run: |
+          python scripts/verify_api_live.py \
+            --migrate \
+            --seed-fixture \
+            --expect-pg-major 18
