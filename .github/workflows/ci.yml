@@ -202,3 +202,14 @@ jobs:
           docker exec ${{ job.services.postgres.id }} psql -U aqariq -d aqariq_verify \
             -c "CREATE EXTENSION IF NOT EXISTS postgis;" \
             -c "CREATE EXTENSION IF NOT EXISTS vector;"
+      
+      - name: Verify API live (migrate + fixture + all endpoints)
+        env:
+          DATABASE_URL: postgresql+asyncpg://aqariq:aqariq@localhost:5432/aqariq_verify
+          PYTHONPATH: .
+          
+        run: |
+          python scripts/verify_api_live.py \
+            --migrate \
+            --seed-fixture \
+            --expect-pg-major 18
