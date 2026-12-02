@@ -324,16 +324,48 @@ class TestPriceStatsDecimalSerialization:
     never 500 the endpoint."""
 
     async def test_price_stats_caches_decimals(self, sqlite_session, redis):
+        """percentile_cont is Postgres-only, so the aggregate row is
+        faked at the execute seam — what this asserts is the repo's
+        cache-write path: Decimals stringified, JSON round-trips."""
+        from decimal import Decimal
         from src.db.search import PropertySearchFilters
-        repo = PropertiesRepository(sqlite_session, redis=redis)
-        stats = await repo.price_stats(PropertySearchFilters())
-        # The row itself is empty; assert the cache write path works
-        # and the entry is JSON (a Decimal there would have raised).
+
+        class _Row:
+            _mapping = {
+                "count": 2,
+                "min_price": Decimal("1000000.00"),
+                "max_price": Decimal("9000000.00"),
+                "avg_price": Decimal("5000000.00"),
+                "median_price": Decimal("4800000.00"),
+                "p90_price": Decimal("8500000.00"),
+                "min_price_per_m2": Decimal("10000.00"),
+                "max_price_per_m2": Decimal("90000.00"),
+                "avg_price_per_m2": Decimal("50000.00"),
+                "median_price_per_m2": Decimal("48000.00"),
+                "p90_price_per_m2": Decimal("85000.00"),
+            }
+
+        class _Result:
+            def one(self):
+                return _Row()
+
+        original_execute = sqlite_session.execute
+
+        async def fake_execute(*args, **kwargs):
+            return _Result()
+
+        sqlite_session.execute = fake_execute  # type: ignore[method-assign]
+        try:
+            repo = PropertiesRepository(sqlite_session, redis=redis)
+            stats = await repo.price_stats(PropertySearchFilters())
+        finally:
+            sqlite_session.execute = original_execute
+        assert stats["min_price"] == "1000000"
         keys = await redis.raw.keys(f"{redis.namespace}:props:pstats:*")
         assert len(keys) == 1
-        cached = await redis.get_json(keys[0].split(":", 2)[-1])
-        assert isinstance(cached, dict)
-        assert cached == stats
+        import json as _json
+        cached = _json.loads(await redis.raw.get(keys[0]))
+        assert cached == stats  # JSON-native: the write never raised
 
     async def test_price_stats_stringifies_decimal_values(self):
         from decimal import Decimal
