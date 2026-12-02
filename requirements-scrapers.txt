@@ -1,0 +1,25 @@
+# Scraper project dependencies — DEVELOPMENT ONLY (post-pivot).
+#
+# `scrappers/` is a development artifact kept for reference and local
+# dataset regeneration: the hosted GitHub Actions runners originate
+# from datacenter IP ranges the portals (PropertyFinder, Nawy) block,
+# so scraping runs only on a developer machine with a residential IP.
+# Nothing in `src/` imports this package and the deployed service never
+# installs these requirements — that is why they live here and not in
+# requirements.txt (installing Scrapy + Playwright + a Chromium build
+# in production would be dead weight and a CVE surface).
+#
+# Local regeneration procedure (see docs/Project-Description.md §
+# "Data strategy — static-dataset pivot"):
+#
+#   pip install -r requirements.txt -r requirements-scrapers.txt
+#   scrapy crawl nawy -s CHECKPOINT_DIR=scrappers/checkpoints   # etc.
+#   # -> scrappers/unified_output.jsonl (gitignored)
+#   python -m src.etl.pipeline --raw scrappers/unified_output.jsonl \
+#       --out data/processed --llm
+#   DATABASE_URL=... python scripts/seed_db.py
+#
+# Versions pinned to the versions the 2026-11 snapshot was crawled with.
+scrapy==2.13.3
+scrapy-playwright==0.0.43
+playwright==1.55.0
