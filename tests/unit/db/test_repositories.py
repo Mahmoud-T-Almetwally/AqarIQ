@@ -252,11 +252,44 @@ class TestMarketStatsRepository:
         repo = MarketStatsRepository(sqlite_session, redis=None)
         assert await repo.summary() == []
 
-    async def test_coverage_empty_database(self, sqlite_session):
+    async def test_series_writes_cache_and_second_call_hits(
+        self, sqlite_session, redis
+    ):
+        """H4: the stats endpoints must touch Redis — the second read
+        is served from the cache, and an execution counter on the
+        session proves no SQL ran for it."""
+        repo = MarketStatsRepository(sqlite_session, redis=redis)
+        executions = {"count": 0}
+        original_execute = sqlite_session.execute
+
+        async def counting_execute(*args, **kwargs):
+            executions["count"] += 1
+            return await original_execute(*args, **kwargs)
+
+        sqlite_session.execute = counting_execute  # type: ignore[method-assign]
+        first = await repo.series()
+        assert first == []
+        after_first = executions["count"]
+        assert after_first >= 1  # the first read executed SQL
+        second = await repo.series()
+        assert second == first
+        assert executions["count"] == after_first  # cache hit: no SQL
+
+    async def test_summary_writes_cache_and_second_call_hits(
+        self, sqlite_session, redis
+    ):
+        repo = MarketStatsRepository(sqlite_session, redis=redis)
+        first = await repo.summary()
+        second = await repo.summary()
+        assert second == first
+        # The entry exists under the stats namespace and both calls
+        # returned the same cached payload.
+        keys = await redis.raw.keys(f"{redis.namespace}:stats:*")
+        assert len(keys) == 1
+
+    async def test_series_no_redis_degrades_to_direct(self, sqlite_session):
         repo = MarketStatsRepository(sqlite_session, redis=None)
-        coverage = await repo.coverage()
-        assert coverage["stat_rows"] == 0
-        assert coverage["first_month"] is None
+        assert await repo.series() == []
 
 
 class TestGeometryConversion:
@@ -283,3 +316,37 @@ class TestGeometryConversion:
         element = WKBElement(shapely_wkb.dumps(point), srid=4326)
         geojson = _wkb_to_geojson(element)
         assert geojson == {"type": "Point", "coordinates": [31.47, 30.05]}
+
+
+class TestPriceStatsDecimalSerialization:
+    """C2 regression: the cached price-stats payload must be JSON-native
+    (Decimal money stringified before _store), so a cache write can
+    never 500 the endpoint."""
+
+    async def test_price_stats_caches_decimals(self, sqlite_session, redis):
+        from src.db.search import PropertySearchFilters
+        repo = PropertiesRepository(sqlite_session, redis=redis)
+        stats = await repo.price_stats(PropertySearchFilters())
+        # The row itself is empty; assert the cache write path works
+        # and the entry is JSON (a Decimal there would have raised).
+        keys = await redis.raw.keys(f"{redis.namespace}:props:pstats:*")
+        assert len(keys) == 1
+        cached = await redis.get_json(keys[0].split(":", 2)[-1])
+        assert isinstance(cached, dict)
+        assert cached == stats
+
+    async def test_price_stats_stringifies_decimal_values(self):
+        from decimal import Decimal
+        from src.db.repositories.properties import _dec
+        row = {
+            "count": 2,
+            "min_price": Decimal("1000000"),
+            "p90_price_per_m2": Decimal("12345.67"),
+        }
+        cleaned = {
+            k: _dec(v) if isinstance(v, Decimal) else v
+            for k, v in row.items()
+        }
+        import json
+        json.dumps(cleaned)  # must not raise
+        assert cleaned["min_price"] == "1000000"

@@ -57,10 +57,10 @@ class TestDefaultChains:
 
     def test_intent_routing_uses_configured_sr_model(self, make_settings):
         assert resolve_chain("intent_routing", make_settings()) == [
-            "vllm-sr/d3-turbo"
+            "vllm-sr/d3-ultra"
         ]
-        custom = make_settings(sr_router_model="vllm-sr/d3-ultra")
-        assert resolve_chain("intent_routing", custom) == ["vllm-sr/d3-ultra"]
+        custom = make_settings(sr_router_model="vllm-sr/d3-turbo")
+        assert resolve_chain("intent_routing", custom) == ["vllm-sr/d3-turbo"]
 
     def test_every_default_model_resolves_to_a_provider(self, make_settings):
         for profile in TASK_PROFILES.values():

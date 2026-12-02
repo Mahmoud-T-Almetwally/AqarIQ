@@ -18,7 +18,10 @@ class TestCurrencyConversion:
         result = apply_financial_rules(listing)
         assert result.price_egp == (Decimal("1000000") * EGP_PER_USD).quantize(Decimal("0.01"))
         assert "currency_converted" in result.flags
-        assert result.currency == "USD"  # source currency preserved
+        # The stored amount is EGP after conversion, so the currency
+        # field must say EGP — an EGP number labeled USD is a double-
+        # conversion trap for consumers (audit M15).
+        assert result.currency == "EGP"
 
     def test_usd_down_payment_converted(self):
         listing = make_listing(

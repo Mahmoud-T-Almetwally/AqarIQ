@@ -60,16 +60,18 @@ class TestRevisionChain:
     def test_linear_chain_single_head(self, alembic_config):
         script = ScriptDirectory.from_config(alembic_config)
         heads = script.get_heads()
-        assert heads == ["0006"]
+        assert heads == ["0007"]
         revisions = {
             rev: script.get_revision(rev)
-            for rev in ("0001", "0002", "0003", "0004", "0005")
+            for rev in ("0001", "0002", "0003", "0004", "0005", "0006")
         }
         assert revisions["0001"].down_revision is None
         assert revisions["0002"].down_revision == "0001"
         assert revisions["0003"].down_revision == "0002"
         assert revisions["0004"].down_revision == "0003"
         assert revisions["0005"].down_revision == "0004"
+        assert revisions["0006"].down_revision == "0005"
+        assert script.get_revision("0007").down_revision == "0006"
 
     def test_every_migration_has_downgrade(self, alembic_config):
         script = ScriptDirectory.from_config(alembic_config)
@@ -153,3 +155,21 @@ class TestModelsMatchMigrations:
                     assert (
                         f"CONSTRAINT {constraint.name} UNIQUE" in upgrade_sql
                     ), f"{table_name}.{constraint.name}"
+
+    def test_check_constraint_names_exact(self, upgrade_sql):
+        """Drift guard (audit H2): constraint names must match the ORM's
+        NAMING_CONVENTION exactly — 0005 created its check constraint
+        under a bare name and 0007 renames it; a bare substring match
+        (``"limit" in sql``) would never catch either drift."""
+        for table_name, table in Base.metadata.tables.items():
+            for constraint in table.constraints:
+                if constraint.__class__.__name__ == "CheckConstraint":
+                    expected = f"CONSTRAINT {constraint.name} CHECK"
+                    assert (
+                        expected in upgrade_sql
+                        or "RENAME CONSTRAINT" in upgrade_sql
+                        and constraint.name in upgrade_sql
+                    ), (
+                        f"{table_name}.{constraint.name}: neither created "
+                        f"nor renamed to its convention name in the chain"
+                    )

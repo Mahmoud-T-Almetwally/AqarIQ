@@ -477,17 +477,37 @@ class TestUploads:
         assert body["ticket"]
         assert body["ext"] == ".png"
         assert body["size_bytes"] > 0
-        assert body["max_per_message"] == 2
+        assert body["max_per_message"] == 3
         assert body["max_per_chat"] == 6
 
     async def test_upload_rejects_type(self, client):
+        # M3: upload errors use the uniform 4xx envelope (422 here),
+        # not HTTP 200 with an error body.
         response = await client.post(
             f"{API}/uploads",
             content=b"#!/bin/sh",
             headers={"content-type": "application/x-sh"},
         )
-        assert response.status_code == 200
-        assert response.json()["error"]["code"] == "unsupported_media_type"
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "validation_error"
+
+    async def test_upload_rejects_type_without_consuming_quota(
+        self, client
+    ):
+        for _ in range(3):
+            await client.post(
+                f"{API}/uploads",
+                content=b"#!/bin/sh",
+                headers={"content-type": "application/x-sh"},
+            )
+        ok = await client.post(
+            f"{API}/uploads",
+            content=b"\x89PNG",
+            headers={"content-type": "image/png"},
+        )
+        # Rejections did not burn upload units (M4): a valid upload
+        # still succeeds afterwards.
+        assert ok.status_code == 200
 
     async def test_upload_rejects_empty(self, client):
         response = await client.post(
@@ -495,7 +515,8 @@ class TestUploads:
             content=b"",
             headers={"content-type": "image/png"},
         )
-        assert response.json()["error"]["code"] == "empty_upload"
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "validation_error"
 
     async def test_upload_rejects_oversize(self, client):
         response = await client.post(
@@ -503,7 +524,8 @@ class TestUploads:
             content=b"x" * (2 * 1024 * 1024 + 1),
             headers={"content-type": "image/png"},
         )
-        assert response.json()["error"]["code"] == "attachment_too_large"
+        assert response.status_code == 422
+        assert response.json()["error"]["code"] == "validation_error"
 
     async def test_attachments_persist_on_message(self, client, chat_app):
         ticket = (
@@ -542,7 +564,7 @@ class TestUploads:
 
     async def test_attachment_per_message_cap(self, client):
         tickets = []
-        for _ in range(3):
+        for _ in range(4):
             tickets.append(
                 (
                     await client.post(
@@ -558,12 +580,18 @@ class TestUploads:
             f"{API}/sessions/{session_id}/messages",
             json={
                 "message": "compare these",
-                "attachments": tickets,  # 3 > cap of 2
+                "attachments": tickets,  # 4 > cap of MAX_CHAT_ATTACHMENTS
                 "stream": False,
             },
         )
         assert response.status_code == 422
-        assert response.json()["error"]["details"]["limit"] == 2
+        # The rejection happens at the request schema (max_length =
+        # MAX_CHAT_ATTACHMENTS = 3) — the uniform 422 envelope carries
+        # the field error under details.errors.
+        body = response.json()
+        assert body["error"]["code"] == "validation_error"
+        field_errors = body["error"]["details"]["errors"]
+        assert any("attachments" in e["field"] for e in field_errors)
 
     async def test_unknown_ticket_rejected(self, client):
         created = await client.post(f"{API}/sessions", json={})
@@ -607,8 +635,25 @@ class TestSurveyResume:
             f"{API}/sessions/{session_id}/survey",
             json={"survey_id": "sq_1", "answers": {"budget_max_egp": 5}},
         )
-        assert response.status_code == 200
-        assert response.json()["error"]["code"] == "no_pending_survey"
+        # M3: the no-pending-survey case is a typed 409 in the uniform
+        # error envelope, not HTTP 200 with an error body.
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "conflict"
+
+    async def test_survey_rejection_does_not_consume_quota(self, client):
+        created = await client.post(f"{API}/sessions", json={})
+        session_id = created.json()["session"]["id"]
+        # A few rejections must not exhaust the messages quota (M4).
+        for _ in range(3):
+            await client.post(
+                f"{API}/sessions/{session_id}/survey",
+                json={"survey_id": "sq_1", "answers": {"budget_max_egp": 5}},
+            )
+        message = await client.post(
+            f"{API}/sessions/{session_id}/messages",
+            json={"message": "hello", "stream": False},
+        )
+        assert message.status_code == 200
 
     async def test_survey_flow_creates_then_resumes(self, client, chat_app):
         # A criteria-less search produces the survey (heuristic router,
@@ -632,12 +677,41 @@ class TestSurveyResume:
         )
         assert response.status_code == 200
         envelope = response.json()
-        # No database configured → db_search's failure degrades to a
-        # snag/fallback block; the criteria were still applied.
-        assert envelope["blocks"]
+        # C1 regression: answering the survey must run the search it
+        # exists to trigger — a properties block (from the faked
+        # search repo) rides in the envelope, not just any block.
+        block_types = [b.get("type") for b in envelope["blocks"]]
+        assert "properties" in block_types, (
+            f"survey resume must emit a properties block, got {block_types}"
+        )
+        properties_block = next(
+            b for b in envelope["blocks"] if b.get("type") == "properties"
+        )
+        assert properties_block["total"] == 42
+        assert properties_block["items"][0]["title"] == "Sunny apartment"
         info = await client.get(f"{API}/sessions/{session_id}")
         assert info.json()["phase"] == "complete"
         assert info.json()["criteria"].get("budget_max_egp") == 5000000
+
+    async def test_survey_resume_via_message_payload_runs_search(self, client):
+        """The free-text resume path (survey_answers on a normal message)
+        triggers the search too — the same state machine, other door."""
+        created = await client.post(
+            f"{API}/sessions", json={"message": "عايز وحدة", "stream": False}
+        )
+        session_id = created.json()["session"]["id"]
+        response = await client.post(
+            f"{API}/sessions/{session_id}/messages",
+            json={
+                "message": "الميزانية ٥ مليون",
+                "survey_answers": {"budget_max_egp": 5000000},
+                "stream": False,
+            },
+        )
+        assert response.status_code == 200
+        # stream=false answers with the bare envelope (no wrapper).
+        block_types = [b.get("type") for b in response.json()["blocks"]]
+        assert "properties" in block_types, block_types
 
 
 # ---------------------------------------------------------------------------

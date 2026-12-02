@@ -683,3 +683,25 @@ class TestAppWiring:
         assert first.json() == second.json()
         assert executions["n"] >= 1  # at least one real execution
         await redis.aclose()
+
+
+class TestCountEndpoint:
+    """GET /properties/count — cheapest endpoint, previously zero
+    HTTP-level coverage (audit section 9)."""
+
+    async def test_count_returns_total(self, client):
+        http, _ = client
+        response = await http.get("/api/v1/properties/count")
+        assert response.status_code == 200
+        body = response.json()
+        assert body["total"] == 2
+        assert "limit" in body and "offset" in body
+
+    async def test_count_with_filters(self, client):
+        http, _ = client
+        response = await http.get(
+            "/api/v1/properties/count",
+            params={"property_type": "apartment", "price_max": 5000000},
+        )
+        assert response.status_code == 200
+        assert response.json()["total"] == 2

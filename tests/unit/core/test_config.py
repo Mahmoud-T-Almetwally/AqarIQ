@@ -81,7 +81,7 @@ class TestDefaults:
         assert settings.groq_prompt_guard_model == (
             "meta-llama/llama-prompt-guard-2-86m"
         )
-        assert settings.sr_router_model == "vllm-sr/d3-turbo"
+        assert settings.sr_router_model == "vllm-sr/d3-ultra"
 
     def test_test_environment(self, make_settings):
         settings = make_settings(environment="test")

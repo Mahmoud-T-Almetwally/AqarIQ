@@ -125,7 +125,7 @@ class TestRotation:
     def test_unmanaged_model_has_no_local_limits(self, make_ring, tracker):
         ring = make_ring("sr", ["k1"], tracker=tracker)
         for _ in range(100):
-            ring.acquire("vllm-sr/d3-turbo")
+            ring.acquire("vllm-sr/d3-ultra")
 
     def test_header_reported_remaining_blocks_key(self, make_ring, tracker):
         """Provider-reported x-ratelimit-remaining wins over our local

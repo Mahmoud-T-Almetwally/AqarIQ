@@ -171,6 +171,11 @@ def build_seed_plan(processed: Path) -> dict[str, Any]:
         "listings": listings,
         "properties": properties,
         "locations": locations,
+        # (city_canonical, compound_key) → index into ``locations`` —
+        # the city-scoped identity of a compound (H3): the same compound
+        # name in two cities is two different rows, and every draft/stat
+        # lookup must go through this index, never a name-only scan.
+        "location_index": location_index,
         "market_stats": market_stats,
         "city_display": city_display,
         "embeddings": embeddings,
@@ -183,6 +188,15 @@ def validate_plan(plan: dict[str, Any]) -> list[str]:
     listing_ids = {(row["platform"], row["source_id"]) for row in plan["listings"]}
     if len(listing_ids) != len(plan["listings"]):
         errors.append("duplicate (platform, source_id) in 07_merged.jsonl")
+    # Migration 0002's unique constraint: a portal relist under a new
+    # source_id but the same source_url would crash the upsert with a
+    # raw driver error — fail here, planned and named, instead.
+    listing_urls = {(row["platform"], row["source_url"]) for row in plan["listings"]}
+    if len(listing_urls) != len(plan["listings"]):
+        errors.append(
+            "duplicate (platform, source_url) in 07_merged.jsonl "
+            "(uq_scraped_listings_source_url)"
+        )
     property_ids = {p["property_id"] for p in plan["properties"]}
     for listing in plan["listings"]:
         if listing.get("property_id") not in property_ids:
@@ -197,7 +211,7 @@ def validate_plan(plan: dict[str, Any]) -> list[str]:
 
 
 async def seed(plan: dict[str, Any], database_url: str) -> None:
-    from sqlalchemy import bindparam, delete, select, update
+    from sqlalchemy import bindparam, delete, func, select, update
     from sqlalchemy.dialects.postgresql import insert as pg_insert
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
@@ -279,6 +293,14 @@ async def seed(plan: dict[str, Any], database_url: str) -> None:
                             "agent_name": stmt.excluded.agent_name,
                             "listed_date": stmt.excluded.listed_date,
                             "title_normalized": stmt.excluded.title_normalized,
+                            # A re-seed is a re-observation of the same
+                            # ad: last_seen_at must advance (the column
+                            # means "when this crawler last saw it"),
+                            # and the source_url follows the canonical
+                            # redirect trail the artifact carries.
+                            "last_seen_at": func.now(),
+                            "source_url": stmt.excluded.source_url,
+                            "title_raw": stmt.excluded.title_raw,
                         },
                     )
                 )
@@ -501,25 +523,60 @@ def _dec(value: Any) -> Decimal | None:
 
 
 def _location_entry_for_draft(plan: dict[str, Any], draft: dict[str, Any]) -> dict[str, Any]:
-    """The registry/city location row a property draft belongs to."""
-    compound_key = draft.get("compound_key")
-    city_canonical = draft["city_canonical"]
-    for entry in plan["locations"]:
-        if compound_key:
-            if entry["name_normalized"] == compound_key and entry["compound"] is not None:
-                return entry
-        elif entry["compound"] is None and entry["name_normalized"] == city_canonical:
-            return entry
-    raise KeyError(f"no location entry for draft {draft['property_id']}")
+    """The registry/city location row a property draft belongs to.
+
+    Compound identity is city-scoped (the same compound name can exist
+    in two cities — the registry is keyed by ``(city, compound)``), so
+    the lookup goes through the plan's ``_location_id`` correlation
+    index computed in :func:`build_seed_plan` — never a city-blind name
+    scan, which would send every draft from the second city to the
+    first city's row.
+    """
+    location_id = draft.get("_location_id")
+    if location_id is None:
+        location_id = _resolve_location_index(plan, draft)
+    try:
+        return plan["locations"][location_id]
+    except (KeyError, IndexError, TypeError) as error:
+        raise KeyError(
+            f"no location entry for draft {draft['property_id']} "
+            f"({draft.get('city_canonical')}/{draft.get('compound_key')})"
+        ) from error
 
 
 def _location_entry_for_stat(plan: dict[str, Any], stat: dict[str, Any]) -> dict[str, Any]:
-    for entry in plan["locations"]:
-        if entry["name_normalized"] == stat["scope"]:
-            if stat["scope"] != stat["city_canonical"] and entry["compound"] is None:
-                continue
-            return entry
-    raise KeyError(f"no location entry for stat {stat['scope']}/{stat['property_type']}")
+    """Same city-scoped lookup for a market-stats row (scope is the
+    compound key; the city comes from the stat's own ``city_canonical``)."""
+    location_id = stat.get("_location_id")
+    if location_id is None:
+        location_id = _resolve_stat_location_index(plan, stat)
+    try:
+        return plan["locations"][location_id]
+    except (KeyError, IndexError, TypeError) as error:
+        raise KeyError(
+            f"no location entry for stat {stat.get('scope')}/"
+            f"{stat.get('property_type')}"
+        ) from error
+
+
+def _resolve_location_index(plan: dict[str, Any], draft: dict[str, Any]) -> int:
+    """Fallback resolution (drafts arriving without ``_location_id``):
+    the same ``(city_canonical, compound_key)`` key the plan's index
+    uses — city-scoped by construction."""
+    index: dict[str, int] = plan["location_index"]
+    compound_key = draft.get("compound_key")
+    city = draft["city_canonical"]
+    if compound_key:
+        return index[f"{city}/{compound_key}"]
+    return index[city]
+
+
+def _resolve_stat_location_index(plan: dict[str, Any], stat: dict[str, Any]) -> int:
+    index: dict[str, int] = plan["location_index"]
+    scope = stat["scope"]
+    if scope != stat["city_canonical"]:
+        return index[f"{stat['city_canonical']}/{scope}"]
+    return index[scope]
 
 
 def main() -> int:

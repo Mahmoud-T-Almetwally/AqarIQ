@@ -132,7 +132,38 @@ class TestIntentHeuristic:
         updates = extract_criteria_heuristic("3 bedroom villa in New Cairo")
         assert "villa" in updates["property_types"]
         assert updates["bedrooms_min"] == 3
-        assert "New Cairo" in updates["compounds"]
+        # M7: New Cairo is a city — city words route through the cities
+        # slot (the compounds slot only matches compound rows).
+        assert "New Cairo" in updates["cities"]
+        assert "compounds" not in updates
+
+    def test_arabic_city_word_routes_to_cities(self):
+        # M7 regression: the Arabic city word المعادي used to land in
+        # compounds (where it can never match) and silently produced
+        # an unfiltered search.
+        updates = extract_criteria_heuristic("شقة في المعادي")
+        assert "المعادي" in updates["cities"]
+        assert "compounds" not in updates
+
+    def test_compound_word_routes_to_compounds(self):
+        # Madinty is a compound; the old table misspelled it "Madinti".
+        updates = extract_criteria_heuristic("وحدة في Madinty")
+        assert "Madinty" in updates["compounds"]
+
+    def test_bathrooms_size_delivery_year_extracted(self):
+        # M6: long-tail slots are no longer silently ignored.
+        updates = extract_criteria_heuristic(
+            "شقة 3 حمامات 200 متر تسليم 2027"
+        )
+        assert updates["bathrooms_min"] == 3
+        assert updates["size_min_m2"] == 190
+        assert updates["size_max_m2"] == 210
+        assert updates["delivery_year_min"] == 2027
+        assert updates["delivery_year_max"] == 2027
+
+    def test_down_payment_extracted(self):
+        updates = extract_criteria_heuristic("مقدم 2 مليون")
+        assert updates["down_payment_max_egp"] == 2_000_000
 
     def test_budget_min_marker(self):
         updates = extract_criteria_heuristic("units from 10 million")

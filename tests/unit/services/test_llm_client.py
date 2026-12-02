@@ -393,7 +393,7 @@ class TestMakeLlmClients:
         )
         assert clients["gemini"].default_model == "gemini-3.5-flash-lite"
         assert clients["groq"].default_model == "openai/gpt-oss-120b"
-        assert clients["sr"].default_model == "vllm-sr/d3-turbo"
+        assert clients["sr"].default_model == "vllm-sr/d3-ultra"
 
     def test_missing_gemini_key_fails_fast(self, make_settings):
         settings = make_settings(
