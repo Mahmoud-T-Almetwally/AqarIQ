@@ -8,6 +8,19 @@ The platform runs end-to-end on a **100% free-tier cloud stack, no credit card r
 
 ---
 
+### **Data strategy — static-dataset pivot (2026-11)**
+
+Live scraping was **removed from the pipeline**: GitHub Actions runners originate from datacenter IP ranges that the Egyptian portals (PropertyFinder, Nawy) block, so the nightly Scrapy runs, the RabbitMQ stage-2 queue and the in-process consumer are **deferred** (the `mq_client` stays for a future local re-crawl). The data path is now:
+
+1. **One-time local crawl** — `scrappers/` is a **development artifact**: kept in the repo for reference and dataset regeneration, never deployed. Its dependencies live in `requirements-scrapers.txt` (Scrapy, scrapy-playwright, playwright), deliberately outside the service's `requirements.txt`; CI keeps it import-clean (syntax gate + import check) so the artifact cannot rot.
+2. **Offline pipeline** — `python -m src.etl.pipeline --raw scrappers/unified_output.jsonl --out data/processed [--llm]`: Stages 1–7 with per-stage checkpoints, then market stats and the run manifest.
+3. **Idempotent seed** — `DATABASE_URL=... python scripts/seed_db.py`: locations get-or-create, listings/financials/stats upsert, properties rebuilt deterministically.
+4. **Live verification** — `python scripts/verify_api_live.py --migrate [--seed-fixture]` runs the whole API against a real database; CI runs it on every push against a disposable Postgres 18 + PostGIS + pgvector service (see `.github/workflows/ci.yml`, job `live-verify`).
+
+Sections 1, 3, 7 and 8 below still describe the *target* live architecture; where they conflict with this note, this note is the current truth.
+
+---
+
 ### **1. Hosting & Infrastructure Stack**
 
 All limits below were verified against provider documentation as of November 2026; the two places where public docs are incomplete carry an inline caveat.
@@ -159,11 +172,13 @@ RealEstateAnalysis/
 │   │   ├── 0002_core_tables.py
 │   │   ├── 0003_chat_tables.py
 │   │   ├── 0004_market_stats_hnsw.py
-│   │   └── 0005_schema_pivot.py
+│   │   ├── 0005_schema_pivot.py
+│   │   ├── 0006_agent_core.py
+│   │   └── 0007_rename_attached_files_constraint.py
 │   ├── env.py
 │   └── script.py.mako
-├── data/
-│   └── processed/
+├── data/                  # generated, gitignored — regenerate via
+│   └── processed/         # `python -m src.etl.pipeline` (see pivot note)
 │       ├── 01_validated.jsonl.gz
 │       ├── 02_hygiene.jsonl.gz
 │       ├── 03_canonical.jsonl.gz
@@ -185,8 +200,8 @@ RealEstateAnalysis/
 ├── .github/
 │   └── workflows/
 │       └── ci.yml
-├── scrappers/
-│   ├── checkpoints/
+├── scrappers/             # development artifact — never deployed (pivot note)
+│   ├── checkpoints/       # gitignored crawl state
 │   │   ├── nawy.ckpt.json
 │   │   └── property_finder.ckpt.json
 │   ├── rea/
@@ -202,7 +217,7 @@ RealEstateAnalysis/
 │   │   ├── settings.py
 │   │   └── utils.py
 │   ├── scrapy.cfg
-│   └── unified_output.jsonl
+│   └── unified_output.jsonl   # gitignored — output of the local crawl
 ├── scripts/
 │   ├── build_fixture.py
 │   ├── data_quality_report.md
@@ -210,7 +225,8 @@ RealEstateAnalysis/
 │   ├── eda_report.md
 │   ├── explore_data.py
 │   ├── seed_db.py
-│   └── smoke_core.py
+│   ├── smoke_core.py
+│   └── verify_api_live.py    # live-stack verifier (CI job: live-verify)
 ├── src/
 │   ├── agent/
 │   │   ├── llm/
@@ -312,6 +328,7 @@ RealEstateAnalysis/
 ├── pytest.ini
 ├── README.md
 ├── requirements-dev.txt
+├── requirements-scrapers.txt   # dev-only (scrappers/ artifact)
 ├── requirements.txt
 └── ruff.toml
 ```
