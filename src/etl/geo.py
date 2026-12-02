@@ -144,9 +144,18 @@ def canonical_city(raw: str | None) -> str:
     """Raw city string → canonical key. Raises on unmapped values."""
     if not raw or not raw.strip():
         raise UnmappedValueError("city is required (100% coverage in snapshot)")
+    # Normalize *before* every lookup (L15): the dictionary keys are
+    # Title Case, so the old 'normalized' first probe could never hit
+    # and a lowercase/double-spaced raw name dead-lettered.
     key = normalize_name_key(raw) or ""
-    canonical = CITY_CANONICAL.get(key, CITY_CANONICAL.get(raw.strip()))
+    canonical = CITY_CANONICAL.get(key)
     if canonical is None:
+        canonical = CITY_CANONICAL.get(raw.strip())
+    if canonical is None:
+        wanted = key.replace(" ", "_")
+        for dict_key, value in CITY_CANONICAL.items():
+            if dict_key.replace(" ", "_").lower() == wanted:
+                return value
         raise UnmappedValueError(f"unmapped city: {raw!r}")
     return canonical
 

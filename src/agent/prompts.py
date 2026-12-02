@@ -49,9 +49,13 @@ Answer with ONLY a JSON object (no markdown, no prose) with these keys:
 - "intent": one of {INTENT_LIST_JSON}
 - "criteria": object with any of these keys found in the message:
   budget_min_egp, budget_max_egp (integers, EGP), property_types (list),
-  bedrooms_min, bedrooms_max (integers), compounds, cities, governorates
-  (lists of names), resale (true/false), payment_scheme (list of
-  "cash"|"installments"|"cash_or_installments")
+  bedrooms_min, bedrooms_max, bathrooms_min, bathrooms_max (integers),
+  size_min_m2, size_max_m2 (integers, square meters), delivery_year_min,
+  delivery_year_max (integers, years), down_payment_max_egp (integer, EGP),
+  compounds, cities, governorates (lists of names), resale (true/false),
+  payment_scheme (list of "cash"|"installments"|"cash_or_installments"),
+  finishing (list of core_and_shell|semi_finished|finished|
+  finished_furnished|finished_ultra|flexi|white_box)
 - "missing_criteria": true when a property search cannot run yet because
   essential criteria are absent (no location AND no budget AND no type)
 - "ambiguity": 0.0-1.0 — how unclear the request is
@@ -64,6 +68,11 @@ Rules:
   "توين هاوس"→twin_house, "كابين"→cabin.
 - Arabic word numerals are budget: "٥ مليون"→5000000, "10 مليون"→10000000,
   "مليون ونص"→1500000. One million = 1000000 EGP.
+- "٢٠٠ متر"→size_min_m2=190, size_max_m2=210; "٣ حمامات"→
+  bathrooms_min=bathrooms_max=3; "تسليم 2027"→delivery_year_min=
+  delivery_year_max=2027; "مقدم ٢ مليون"→down_payment_max_egp=2000000.
+- "سوبر لوكس"→finished, "على المحارة"→core_and_shell, "نص تشطيب"→
+  semi_finished, "مفروش"→finished_furnished.
 - "resale" is true for "ريسيل"/"resale"/secondary market, false for
   primary/new. Unknown → omit the key.
 - Chitchat includes greetings, "who are you", "what can you do".
@@ -151,23 +160,49 @@ def build_synthesis_messages(
     history: list[dict[str, str]],
     tool_outputs: list[dict[str, Any]],
     user_message: str,
+    *,
+    max_context_chars: int = 12_000,
 ) -> list[dict[str, str]]:
     """Assemble the Layer-4 synthesis prompt (bounded, §4 Layer 4).
 
     Tool outputs are compacted to their essentials (a carousel becomes
     counts + top rows, a chart becomes its title) — the full artifacts
     ship to the browser as blocks; the model only needs enough to talk
-    about them accurately. This is also the Groq 8K-TPM context-trim
-    path: the compacted payload stays well under the fallback's budget.
+    about them accurately.
+
+    ``max_context_chars`` is the hard ceiling on the assembled history +
+    tool context (a character budget standing in for the ~6K-token
+    ceiling the Groq fallback's TPM admission control enforces): history
+    messages are kept newest-first, the tool context is truncated at
+    the tail, and the budget guarantees a synthesis turn degrades to
+    artifact-only text only when the *model* is unavailable, not
+    because the prompt outgrew the fallback chain.
     """
     tool_summaries = [
         json.dumps(_compact_tool_output(t), ensure_ascii=False)
         for t in tool_outputs
     ]
     context = "\n".join(tool_summaries) or "(no tool output this turn)"
+    if len(context) > max_context_chars // 2:
+        context = context[: max_context_chars // 2] + "\n…(truncated)"
+
+    # History, newest-first, within the remaining budget (the last
+    # message — the current user turn — always rides along below).
+    history_budget = max_context_chars - len(context)
+    kept: list[dict[str, str]] = []
+    used = 0
+    for message in reversed(history):
+        cost = len(message.get("content") or "")
+        if used + cost > history_budget and kept:
+            break  # keep at least the most recent exchange
+        kept.append(message)
+        used += cost
+        if used > history_budget:
+            break
+    kept.reverse()
     return [
         {"role": "system", "content": SYNTHESIS_SYSTEM_PROMPT},
-        *history,
+        *kept,
         {
             "role": "user",
             "content": (

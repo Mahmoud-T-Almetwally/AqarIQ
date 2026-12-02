@@ -8,16 +8,19 @@ Three tiers, ordered from provably safe to judgment calls:
   inventory relistings).
 * **Tier B (cross-platform exact)** — the same key across portals
   (4 groups / 8 rows verified, e.g. the Bellagio twin house listed on both).
-* **Tier C (fuzzy, conservative)** — blocking key ``(compound, type)`` where
-  size agrees within 5% AND price within 10% (both hard requirements, not
-  votable signals — Nawy inventories carry templated titles and equal
-  beds/baths across *different* units) plus at least one corroborating
-  signal among bedrooms, bathrooms and trigram title similarity >= 0.55.
-  Cross-platform pairs pass on those gates (a broker ad matching a
-  developer listing at the same size and price is the same unit); within a
-  platform a merge additionally requires a **different broker** — identical
-  same-broker rows are sister units in the same phase, not relistings, and
-  templated titles are never sufficient evidence on their own.
+* **Tier C (fuzzy, conservative)** — blocking key ``(city, compound,
+  type)`` where size agrees within 5% AND price within 5% (both hard
+  requirements, not votable signals — Nawy inventories carry templated
+  titles and equal beds/baths across *different* units) plus at least
+  one corroborating signal among bedrooms, bathrooms and trigram title
+  similarity >= 0.55 (a pure-Python Jaccard over character trigrams —
+  pg_trgm-compatible in spirit, computed in Python because the
+  pipeline is offline). Cross-platform pairs pass on those gates (a
+  broker ad matching a developer listing at the same size and price is
+  the same unit); within a platform a merge additionally requires a
+  **different broker** — identical same-broker rows are sister units
+  in the same phase, not relistings, and templated titles are never
+  sufficient evidence on their own.
 
 Merge policy: the property takes the best-populated field per the phase
 plan's platform-precedence table (Nawy for developer/finishing/delivery,
@@ -38,7 +41,7 @@ if TYPE_CHECKING:  # pragma: no cover
     from src.etl.contracts import CleanListing
 
 SIZE_TOLERANCE = Decimal("0.05")
-PRICE_TOLERANCE = Decimal("0.10")
+PRICE_TOLERANCE = Decimal("0.05")
 TITLE_SIM_THRESHOLD = 0.55
 
 
@@ -106,7 +109,7 @@ def tier_c_match(a: CleanListing, b: CleanListing) -> MatchSignals | None:
     templated titles, equal beds/baths and *different* sizes and prices —
     as votable signals those rows produced 1,611 bogus merges (5,244
     "properties"). Size is the unit's defining physical attribute and the
-    crawl window is two weeks (prices do not move >10% in it), so both must
+    crawl window is two weeks (prices do not move >5% in it), so both must
     agree; beds/baths/title remain corroborating signals.
     """
     signals = compute_signals(a, b)
@@ -310,11 +313,18 @@ def deduplicate(listings: list[CleanListing]) -> DedupResult:
             stats["tier_a_rows"] += len(indices)
 
     # --- Tier C: fuzzy within (compound, type) blocks --------------------------
-    blocks: dict[tuple[str | None, str], list[int]] = {}
+    # City-scoped blocks (same discipline as Tiers A/B): a compound name
+    # repeated across cities is two different places, and blocking on
+    # (compound, type) alone would let same-sized, same-priced units in
+    # different cities merge into one property.
+    blocks: dict[tuple[str | None, str, str], list[int]] = {}
     for idx, listing in enumerate(listings):
         if listing.compound_key is None:
             continue
-        blocks.setdefault((listing.compound_key, listing.property_type), []).append(idx)
+        blocks.setdefault(
+            (listing.city_canonical, listing.compound_key, listing.property_type),
+            [],
+        ).append(idx)
     for block in blocks.values():
         if len(block) < 2:
             continue

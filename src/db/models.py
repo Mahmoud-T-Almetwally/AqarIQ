@@ -36,7 +36,10 @@ NAMING_CONVENTION: dict[str, str] = {
 }
 
 EMBEDDING_DIMENSIONS = 768  # gemini-embedding-2, Matryoshka-truncated 3072→768
-MAX_CHAT_ATTACHMENTS = 3
+# One source of truth for the per-message attachment cap (audit M8):
+# config owns the constant; the DB constraint, the request schema and
+# the enforced policy all reference it.
+from src.core.config import MAX_CHAT_ATTACHMENTS  # noqa: E402
 
 
 class Base(DeclarativeBase):
@@ -114,7 +117,7 @@ class Property(Base):
     bathrooms: Mapped[int | None] = mapped_column(SmallInteger)
     finishing: Mapped[str | None] = mapped_column(
         String(40),
-        comment="core_and_shell | semi_finished | finished | ultra",
+        comment="core_and_shell | semi_finished | finished | finished_furnished | finished_ultra | flexi | white_box",
     )
     furnished: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     delivery_year: Mapped[int | None] = mapped_column(

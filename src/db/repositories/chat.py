@@ -28,7 +28,7 @@ from __future__ import annotations
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -254,21 +254,6 @@ class ChatRepository:
             "context": report.context,
             "created_at": report.created_at,
         }
-
-    async def prune_expired_reports(self) -> int:
-        """Delete reports past their retention bound (maintenance)."""
-        try:
-            result = await self._session.execute(
-                delete(ChatReport).where(
-                    ChatReport.expires_at.isnot(None),
-                    ChatReport.expires_at < func.now(),
-                )
-            )
-            await self._session.commit()
-            return int(getattr(result, "rowcount", 0) or 0)
-        except SQLAlchemyError as error:
-            await self._session.rollback()
-            raise self._database_error("prune_expired_reports", error) from error
 
     # ------------------------------------------------------------------
     # Internals

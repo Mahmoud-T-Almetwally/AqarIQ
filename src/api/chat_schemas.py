@@ -13,6 +13,8 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from src.core.config import MAX_CHAT_ATTACHMENTS
+
 
 class CreateSessionRequest(BaseModel):
     """``POST /chat/sessions`` — start a conversation."""
@@ -34,9 +36,11 @@ class SendMessageRequest(BaseModel):
     # answer value, e.g. {"budget_max_egp": 5000000}.
     survey_answers: dict[str, Any] | None = Field(default=None)
     # Attachment descriptors from a prior upload (keys, not raw bytes).
+    # The transport cap mirrors the DB constraint and the enforced
+    # policy (MAX_CHAT_ATTACHMENTS — one constant, audit M8).
     attachments: list[str] = Field(
         default_factory=list,
-        max_length=3,
+        max_length=MAX_CHAT_ATTACHMENTS,
         description="Upload ticket ids from POST /chat/uploads",
     )
 

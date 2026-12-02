@@ -247,7 +247,26 @@ def make_llm_stack(
     still gets a working (partial) pool; a chain model whose provider is
     absent simply fails over and is reported as ``unavailable`` in
     telemetry. No credentials at all yields a stack with an empty pool.
+
+    Every task chain is resolved here — the fail-fast contract
+    (Agent-LLM.md §4: "unknown ids fail at startup"): a typo in an
+    ``LLM_CHAIN_*`` override raises :class:`ConfigurationError` at boot
+    rather than a bare ``ValueError`` at the first chat message (which
+    is not an ``LLMError``, so it would bypass failover and the API
+    exception handlers and 500 every turn with no boot-time signal).
     """
+    from src.agent.llm.routing import TASK_PROFILES, resolve_chain
+    from src.core.exceptions import ConfigurationError
+
+    for profile in TASK_PROFILES.values():
+        try:
+            resolve_chain(profile.name, settings)
+        except ValueError as error:
+            raise ConfigurationError(
+                f"Invalid LLM chain for task {profile.name!r}: {error}",
+                details={"task": profile.name},
+            ) from error
+
     tracker = UsageTracker(
         max_events=settings.llm_telemetry_max_events,
         max_dimension_values=settings.llm_telemetry_max_dimension_values,

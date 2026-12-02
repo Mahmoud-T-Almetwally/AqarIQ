@@ -95,12 +95,16 @@ class PropertiesRepository:
 
         The list page and the count run in one transaction; the count is
         exact (no `reltstats` estimation) because every predicate is a
-        correlated EXISTS — no dedup needed on the count.
+        correlated EXISTS — no dedup needed on the count. Deep-offset
+        pages (``is_cacheable()`` false) skip the cache entirely: they
+        churn the Upstash LRU without ever being hit again.
         """
+        cacheable = filters.is_cacheable()
         cache_key = f"search:{filters.cache_key()}"
-        cached = await self._cached(cache_key)
-        if cached is not None and isinstance(cached, dict):
-            return cached["items"], cached["total"]
+        if cacheable:
+            cached = await self._cached(cache_key)
+            if cached is not None and isinstance(cached, dict):
+                return cached["items"], cached["total"]
 
         try:
             result = await self._session.execute(build_property_select(filters))
@@ -112,21 +116,25 @@ class PropertiesRepository:
             raise self._database_error("search", error) from error
 
         items = [self._summary_from_row(row) for row in rows]
-        await self._store(cache_key, {"items": items, "total": total})
+        if cacheable:
+            await self._store(cache_key, {"items": items, "total": total})
         return items, total
 
     async def count(self, filters: PropertySearchFilters) -> int:
+        cacheable = filters.is_cacheable()
         cache_key = f"count:{filters.cache_key()}"
-        cached = await self._cached(cache_key)
-        if cached is not None and isinstance(cached, list):
-            return int(cached[0])
+        if cacheable:
+            cached = await self._cached(cache_key)
+            if cached is not None and isinstance(cached, list):
+                return int(cached[0])
         try:
             total = (
                 await self._session.execute(build_count_select(filters))
             ).scalar_one()
         except SQLAlchemyError as error:
             raise self._database_error("count", error) from error
-        await self._store(cache_key, [total])
+        if cacheable:
+            await self._store(cache_key, [total])
         return total
 
     # ------------------------------------------------------------------
@@ -140,12 +148,15 @@ class PropertiesRepository:
 
         ``total`` counts properties with coordinates only — the map can
         not show the rest, and a "1,234 results" badge over 900 dots
-        would be a lie.
+        would be a lie. Deep-offset panes skip the cache
+        (``is_cacheable()``, same LRU policy as ``search``).
         """
+        cacheable = filters.is_cacheable()
         cache_key = f"map:{filters.cache_key()}"
-        cached = await self._cached(cache_key)
-        if cached is not None and isinstance(cached, dict):
-            return cached["features"], cached["total"]
+        if cacheable:
+            cached = await self._cached(cache_key)
+            if cached is not None and isinstance(cached, dict):
+                return cached["features"], cached["total"]
 
         try:
             result = await self._session.execute(build_map_select(filters))
@@ -180,7 +191,8 @@ class PropertiesRepository:
         located_filters = filters.model_copy(update={"limit": 1, "offset": 0})
         located_total = await self.count_located(located_filters)
         payload = {"features": features, "total": located_total}
-        await self._store(cache_key, payload)
+        if cacheable:
+            await self._store(cache_key, payload)
         return features, located_total
 
     async def count_located(self, filters: PropertySearchFilters) -> int:
@@ -234,7 +246,14 @@ class PropertiesRepository:
             ).one()
         except SQLAlchemyError as error:
             raise self._database_error("price_stats", error) from error
-        stats = dict(row._mapping)
+        # Stringify money before caching: asyncpg maps NUMERIC to
+        # Decimal, and every other method in this repository passes
+        # through _dec() before _store(); the cached payload must be
+        # JSON-native so a cache write can never 500 the endpoint.
+        stats = {
+            k: _dec(v) if isinstance(v, Decimal) else v
+            for k, v in row._mapping.items()
+        }
         await self._store(cache_key, stats)
         return stats
 

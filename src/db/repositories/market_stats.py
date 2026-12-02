@@ -4,11 +4,15 @@ Stats-first is the whole point (§4): the chart tool and the stats UI read
 this table, never ad-hoc GROUP BYs against a cold database. This
 repository keeps that contract — every method is a guarded, indexed read
 of ``market_stats`` (btree on stat_month, unique slice on location × type
-× month), with the same Redis warm-up the properties path uses.
+× month), served through the Redis cache the stats-first architecture
+promises: ``series()`` and ``summary()`` check Upstash first, store their
+slice on miss, and degrade to the direct read when Redis is unavailable.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import date
 from typing import Any
 
@@ -69,7 +73,20 @@ class MarketStatsRepository:
 
         ``limit`` caps the *months* returned per series (latest first),
         keeping one response bounded however long the history grows.
+
+        Stats-first includes the cache (§2: "precomputed and warmed
+        into Redis"): the slice parameters form the cache key, a hit
+        skips the database entirely, and an outage degrades to the
+        direct read (never a 5xx).
         """
+        cache_key = _slice_cache_key(
+            "series", location_ids, property_types,
+            months_start=months_start, months_end=months_end, limit=limit,
+        )
+        cached = await self._cached(cache_key)
+        if cached is not None and isinstance(cached, list):
+            return cached
+
         conditions: list[ColumnElement[bool]] = []
         if location_ids:
             conditions.append(MarketStat.location_id.in_(location_ids))
@@ -130,7 +147,12 @@ class MarketStatsRepository:
         # chronological order within each series (oldest → newest)
         for entry in series.values():
             entry["points"].reverse()
-        return list(series.values())
+        # Cap the series count (M2): a broad, unfiltered request must
+        # not ship one dataset per (location × type) into a chart
+        # config — the busiest slices carry the signal.
+        result = _cap_series(list(series.values()), limit)
+        await self._store(cache_key, result)
+        return result
 
     # ------------------------------------------------------------------
     # Latest snapshot
@@ -146,8 +168,16 @@ class MarketStatsRepository:
         """The latest month per (location, type), ranked by avg price/m².
 
         The "current market" table: one row per slice, the newest
-        ``stat_month`` only — the landing page's leaderboard.
+        ``stat_month`` only — the landing page's leaderboard. Cached
+        like ``series()`` (stats-first, §2): a hit never touches Neon.
         """
+        cache_key = _slice_cache_key(
+            "summary", location_ids, property_types, limit=limit
+        )
+        cached = await self._cached(cache_key)
+        if cached is not None and isinstance(cached, list):
+            return cached
+
         latest_month = (
             select(func.max(MarketStat.stat_month))
             .where(*_slice_conditions(location_ids, property_types))
@@ -189,29 +219,8 @@ class MarketStatsRepository:
                     "listing_count": stat.listing_count,
                 }
             )
+        await self._store(cache_key, result)
         return result
-
-    async def coverage(self) -> dict[str, Any]:
-        """One meta row: which months exist, how many slices."""
-        try:
-            row = (
-                await self._session.execute(
-                    select(
-                        func.min(MarketStat.stat_month),
-                        func.max(MarketStat.stat_month),
-                        func.count(MarketStat.id),
-                        func.count(func.distinct(MarketStat.location_id)),
-                    )
-                )
-            ).one()
-        except SQLAlchemyError as error:
-            raise self._database_error("coverage", error) from error
-        return {
-            "first_month": row[0].isoformat() if row[0] else None,
-            "last_month": row[1].isoformat() if row[1] else None,
-            "stat_rows": int(row[2]),
-            "locations_with_stats": int(row[3]),
-        }
 
     def _database_error(self, operation: str, error: Exception) -> DatabaseError:
         logger.error(
@@ -226,6 +235,29 @@ class MarketStatsRepository:
         )
 
 
+# Cap on series per response (M2): an unfiltered "show me the market"
+# would otherwise ship one dataset per (location × type) to the chart
+# config — the busiest slices carry the signal, the rest is noise.
+MAX_SERIES = 12
+
+
+def _cap_series(
+    series: list[dict[str, Any]], limit: int
+) -> list[dict[str, Any]]:
+    """Keep the ``MAX_SERIES`` busiest series (by total listing_count),
+    preserving the repository's ordering for the survivors."""
+    if len(series) <= MAX_SERIES:
+        return series
+    scored = sorted(
+        enumerate(series),
+        key=lambda pair: -sum(
+            p.get("listing_count") or 0 for p in pair[1].get("points") or []
+        ),
+    )
+    keep = sorted(index for index, _ in scored[:MAX_SERIES])
+    return [series[i] for i in keep]
+
+
 def _slice_conditions(
     location_ids: list[int] | None, property_types: list[str] | None
 ) -> list[ColumnElement[bool]]:
@@ -237,10 +269,33 @@ def _slice_conditions(
     return conditions
 
 
+def _slice_cache_key(
+    kind: str,
+    location_ids: list[int] | None,
+    property_types: list[str] | None,
+    *,
+    months_start: date | None = None,
+    months_end: date | None = None,
+    limit: int = 24,
+) -> str:
+    """Stable cache key from the slice parameters (sorted inputs → the
+    same entry for any permutation of the same id/type set)."""
+    payload = {
+        "kind": kind,
+        "location_ids": sorted(location_ids or []),
+        "property_types": sorted(property_types or []),
+        "months_start": months_start.isoformat() if months_start else None,
+        "months_end": months_end.isoformat() if months_end else None,
+        "limit": limit,
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return f"{kind}:{hashlib.sha256(canonical.encode()).hexdigest()}"
+
+
 def _str(value: Any) -> str | None:
     if value is None:
         return None
     return format(value.normalize(), "f") if hasattr(value, "normalize") else str(value)
 
 
-__all__ = ["MarketStatsRepository", "CACHE_TTL_SECONDS"]
+__all__ = ["MarketStatsRepository", "CACHE_TTL_SECONDS", "MAX_SERIES"]

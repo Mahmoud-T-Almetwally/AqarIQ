@@ -79,6 +79,7 @@ from src.api.chat_schemas import (
 )
 from src.api.deps import ChatDeps, ChatDepsDep
 from src.core.exceptions import (
+    ConflictError,
     REAError,
     InvalidInputError,
 )
@@ -100,11 +101,21 @@ def _build_graph(
         """Quota gate for expensive tools (the reports generation cap)."""
         await deps.limiter.check_and_increment("reports", identity.user_key)
 
+    async def refund_tool_hook(tool_name: str) -> None:
+        """Refund the generation unit when the tool *failed* (L12): a
+        pool-less or all-models-spent report_gen must not consume the
+        3/day budget the user never received a report for."""
+        try:
+            await deps.limiter.refund("reports", identity.user_key)
+        except Exception as error:  # noqa: BLE001 - refund is best-effort
+            logger.warning("chat.report_refund_failed", error=str(error))
+
     return AgentGraph(
         intent_router=IntentRouter(deps.pool),
         guardrails=Guardrails(deps.pool),
         on_event=on_event,
         pre_tool_hook=pre_tool_hook,
+        refund_tool_hook=refund_tool_hook,
     )
 
 
@@ -154,6 +165,7 @@ def _validate_message_length(message: str, deps: ChatDeps) -> None:
 # Local-dev stand-in for the object lake (no S3 configured): keeps the
 # upload flow complete without credentials; never used in production.
 _LOCAL_UPLOADS: dict[str, dict[str, Any]] = {}
+_LOCAL_UPLOADS_MAX = 1000  # bounded dev-only fallback (L10)
 
 _EXT_FOR_CONTENT_TYPE = {
     "image/jpeg": ".jpg",
@@ -329,8 +341,10 @@ async def send_message(
     protocol. ``stream=false``: the complete envelope as JSON.
     """
     identity = deps.identity
-    await deps.limiter.check_and_increment("messages", identity.user_key)
+    # Validate before metering (M4): an over-length message must not
+    # burn a messages unit for a turn that never executes.
     _validate_message_length(payload.message, deps)
+    await deps.limiter.check_and_increment("messages", identity.user_key)
 
     # Ownership + existence, then the question stored before the turn
     # runs (crash-safe ordering: lose the answer, never the question).
@@ -384,13 +398,17 @@ async def submit_survey(
     """Resume the graph with structured survey answers — the survey
     block's "one extra round-trip" (§4), metered as a message turn."""
     identity = deps.identity
-    await deps.limiter.check_and_increment("messages", identity.user_key)
 
+    # Ownership/phase check first (M4): a session with no pending
+    # survey must not consume a messages unit.
     state = await _load_state(deps, str(session_id), identity)
     if state.phase != PHASE_AWAITING_CRITERIA or not state.pending_survey:
-        return _error_payload(
-            "No pending survey for this session.", code="no_pending_survey"
+        raise ConflictError(
+            "No pending survey for this session.",
+            details={"session_id": str(session_id)},
         )
+
+    await deps.limiter.check_and_increment("messages", identity.user_key)
 
     async with deps.session_factory() as session:
         repo = ChatRepository(session)
@@ -402,6 +420,19 @@ async def submit_survey(
 
     # The structured path carries its own routing: the API knows this
     # is a survey answer, so the graph skips the Jev call (intent_hint).
+    # The hint names the *destination* and is computed AFTER applying
+    # the answers — answering a pending survey means the user wants the
+    # search it exists to trigger, so the plan resolves to db_search
+    # whenever the answers make the criteria searchable (the same
+    # decision the graph's resume block makes on the free-text path).
+    # _execute_turn re-applies the answers to its own freshly-loaded
+    # state; applying here too is idempotent.
+    apply_survey_answers(state, payload.answers)
+    intent_hint = (
+        "property_search"
+        if state.criteria.is_minimally_searchable()
+        else "chitchat"
+    )
     envelope = await _execute_turn(
         deps,
         str(session_id),
@@ -409,7 +440,7 @@ async def submit_survey(
         json.dumps(payload.answers, ensure_ascii=False),
         survey_answers=payload.answers,
         on_event=None,
-        intent_hint="survey_response",
+        intent_hint=intent_hint,
     )
     return json.loads(envelope.model_dump_json())
 
@@ -430,23 +461,37 @@ async def upload_attachment(
     uploads quota (10/day) applies per user.
     """
     identity = deps.identity
-    await deps.limiter.check_and_increment("uploads", identity.user_key)
-
+    # Validate the request before metering (M4): a rejected upload
+    # must not burn one of the 10 daily units.
     settings = deps.settings
     content_type = (request.headers.get("content-type") or "").split(";")[0]
     ext = _EXT_FOR_CONTENT_TYPE.get(content_type)
     if ext is None:
-        return _error_payload(
+        raise InvalidInputError(
             "Unsupported attachment type. Allowed: JPG, PNG, WebP, PDF.",
-            code="unsupported_media_type",
+            details={"received_content_type": content_type or None},
         )
+
+    # Cheap Content-Length pre-check before reading the body into
+    # memory: an oversized upload is rejected without buffering it.
+    declared_length = request.headers.get("content-length")
+    if declared_length is not None and int(declared_length) > (
+        settings.chat_max_attachment_bytes
+    ):
+        raise InvalidInputError(
+            "Attachment too large (max 2 MiB).",
+            details={"limit_bytes": settings.chat_max_attachment_bytes},
+        )
+
+    await deps.limiter.check_and_increment("uploads", identity.user_key)
 
     body = await request.body()
     if not body:
-        return _error_payload("Empty upload.", code="empty_upload")
+        raise InvalidInputError("Empty upload.")
     if len(body) > settings.chat_max_attachment_bytes:
-        return _error_payload(
-            "Attachment too large (max 2 MiB).", code="attachment_too_large"
+        raise InvalidInputError(
+            "Attachment too large (max 2 MiB).",
+            details={"limit_bytes": settings.chat_max_attachment_bytes},
         )
 
     ticket = uuid.uuid4().hex[:16]
@@ -457,6 +502,8 @@ async def upload_attachment(
         # No lake configured (local dev): a process-local ticket keeps
         # the flow testable end-to-end; the message-time validator
         # accepts exactly these.
+        if len(_LOCAL_UPLOADS) >= _LOCAL_UPLOADS_MAX:
+            _LOCAL_UPLOADS.pop(next(iter(_LOCAL_UPLOADS)))
         _LOCAL_UPLOADS[ticket] = {"ext": ext, "size": len(body)}
         key = f"local://{ticket}{ext}"
 
@@ -482,12 +529,15 @@ async def download_report(
     the "generated reports" download the chat UI offers.
     """
     identity = deps.identity
-    await deps.limiter.check_and_increment(
-        "report_downloads", identity.user_key
-    )
+    # Ownership first (M4): a 404 on a foreign/unknown report must not
+    # consume one of the caller's daily download units.
     async with deps.session_factory() as session:
         repo = ChatRepository(session)
         report = await repo.get_report(report_id, user_key=identity.user_key)
+
+    await deps.limiter.check_and_increment(
+        "report_downloads", identity.user_key
+    )
 
     if format in ("md", "txt"):
         safe_title = _safe_filename(report["title"] or f"report-{report_id}")
@@ -582,10 +632,22 @@ async def _execute_turn(
     state = await _load_state(deps, session_id, identity)
     if survey_answers:
         # Structured answers land directly in the criteria (the same
-        # sanitizer the free-text path uses); the pending survey clears.
+        # sanitizer the free-text path uses). The phase/plan transition
+        # stays the *graph's* to make (its resume block requires
+        # phase == awaiting_criteria and a pending survey — pre-clearing
+        # them here would disable it); the graph rewrites the intent to
+        # property_search once the answers make the search runnable.
         apply_survey_answers(state, survey_answers)
-        state.phase = "complete"
-        state.pending_survey = None
+
+    # The routing hint for survey answers names the destination and is
+    # decided here (after the answers are applied) so the tool plan is
+    # db_search exactly when the criteria became searchable (C1).
+    if intent_hint is None and survey_answers and state.pending_survey:
+        intent_hint = (
+            "property_search"
+            if state.criteria.is_minimally_searchable()
+            else "chitchat"
+        )
 
     async def _emit(event: str, data: dict[str, Any]) -> None:
         if on_event is not None:
@@ -720,10 +782,6 @@ def _text_of(blocks: list[dict[str, Any]]) -> str:
             return str(block.get("md", ""))[:20000]
     kinds = [str(b.get("type")) for b in blocks if b.get("type")]
     return f"[{', '.join(kinds)}]" if kinds else ""
-
-
-def _error_payload(message: str, *, code: str) -> dict[str, Any]:
-    return {"error": {"code": code, "message": message}}
 
 
 def _safe_filename(title: str) -> str:

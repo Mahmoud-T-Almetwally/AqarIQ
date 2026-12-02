@@ -144,7 +144,17 @@ class RedisClient:
     ) -> None:
         await self.set(
             key,
-            json.dumps(value, separators=(",", ":"), ensure_ascii=False),
+            # default=str hardens every caller against non-JSON-native
+            # types (Decimal from Numeric columns, date/datetime, UUID):
+            # the write must never raise past this wrapper's silent-
+            # degradation contract (a TypeError here is not a RedisError
+            # and would bypass _degrade straight to a 500).
+            json.dumps(
+                value,
+                separators=(",", ":"),
+                ensure_ascii=False,
+                default=str,
+            ),
             ttl_seconds=ttl_seconds,
         )
 

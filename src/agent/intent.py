@@ -69,17 +69,63 @@ _PROPERTY_TYPE_WORDS: dict[str, str] = {
 _BUDGET_RE = re.compile(
     r"(\d+(?:[.,]\d+)?)\s*(مليون|مليونين|ملايين|million|m|k|الف|ألف)"
 )
-_BEDROOMS_RE = re.compile(r"(\d)\s*(غرف|غرفة|نوم|bedroom|bed|room)", re.I)
+_BEDROOMS_RE = re.compile(r"(\d{1,2})\s*(غرف|غرفة|نوم|bedroom|bed|room)", re.I)
+_BATHROOMS_RE = re.compile(
+    r"(\d{1,2})\s*(حمام|حمامات|bathroom|bath)", re.I
+)
+_SIZE_RE = re.compile(
+    r"(\d{2,4}(?:[.,]\d+)?)\s*(متر|م²|م2|sqm|m2|meter|square)", re.I
+)
+_DELIVERY_YEAR_RE = re.compile(
+    r"(?:تسليم|استلام|delivery|handover|ready)\D{0,12}(20\d{2})", re.I
+)
+_DOWN_PAYMENT_RE = re.compile(
+    r"(?:مقدم|المقدم|down\s*payment)\s*(?:دفعة|من|of|:)?\s*"
+    r"(\d+(?:[.,]\d+)?)\s*(مليون|مليونين|ملايين|million|m|k|الف|ألف)?",
+    re.I,
+)
+# Finishing words → canonical vocabulary (db/search.FINISHINGS).
+_FINISHING_WORDS: tuple[tuple[str, str], ...] = (
+    ("super lux", "finished"),
+    ("سوبر لوكس", "finished"),
+    ("fully finished", "finished"),
+    ("تشطيب كامل", "finished"),
+    ("تشطيب", "semi_finished"),
+    ("semi finished", "semi_finished"),
+    ("نص تشطيب", "semi_finished"),
+    ("core and shell", "core_and_shell"),
+    ("على المحارة", "core_and_shell"),
+    ("core_and_shell", "core_and_shell"),
+    ("finished_ultra", "finished_ultra"),
+    ("الترا", "finished_ultra"),
+    ("مفروش", "finished_furnished"),
+    ("furnished", "finished_furnished"),
+    ("white box", "white_box"),
+    ("flexi", "flexi"),
+)
+
 # Well-known Egyptian areas (normalized display names — db_search maps
-# them onto the locations vocabulary the same way the API does).
-_AREA_WORDS: tuple[str, ...] = (
-    "New Cairo", "القاهرة الجديدة", "Sheikh Zayed", "الشيخ زايد",
-    "North Coast", "الساحل الشمالي", "El Gouna", "الجونة",
-    "Madinti", "مدينتي", "Mostakbal City", "المستقبل",
-    "6th October", "السادس من أكتوبر", "أكتوبر", "October City",
-    "Zahraa El Maadi", "زهرة المعادي", "Maadi", "المعادي",
-    "Heliopolis", "مصر الجديدة", "Katameya", "القطامية",
-    "Palm Hills", "بالم هيلز", "Mountain View", "ماونتن فيو",
+# them onto the locations vocabulary the same way the API does). The
+# compound/city split matters: a word that names a *city* must not be
+# sent through the compounds slot (M7) — compound rows match by
+# compound key, so a city word there can only match compound rows and
+# an Arabic city word (المعادي) silently produced unfiltered searches.
+_AREA_WORDS: tuple[tuple[str, str], ...] = (
+    # (surface form, slot) — slot is "compounds" or "cities".
+    ("New Cairo", "cities"), ("القاهرة الجديدة", "cities"),
+    ("Sheikh Zayed", "cities"), ("الشيخ زايد", "cities"),
+    ("North Coast", "cities"), ("الساحل الشمالي", "cities"),
+    ("El Gouna", "cities"), ("الجونة", "cities"),
+    ("Madinty", "compounds"), ("مدينتي", "compounds"),
+    ("Mostakbal City", "cities"), ("المستقبل", "cities"),
+    ("6th October", "cities"), ("السادس من أكتوبر", "cities"),
+    ("أكتوبر", "cities"), ("October City", "cities"),
+    ("Zahraa El Maadi", "compounds"), ("زهرة المعادي", "compounds"),
+    ("Maadi", "cities"), ("المعادي", "cities"),
+    ("Heliopolis", "cities"), ("مصر الجديدة", "cities"),
+    ("Katameya", "compounds"), ("القطامية", "compounds"),
+    ("Palm Hills", "compounds"), ("بالم هيلز", "compounds"),
+    ("Mountain View", "compounds"), ("ماونتن فيو", "compounds"),
 )
 
 
@@ -124,13 +170,23 @@ def extract_criteria_heuristic(message: str) -> dict[str, Any]:
         elif unit in ("k", "الف", "ألف"):
             value *= 1_000
         amount = int(value)
-        # "حتى/أقل من/بحد أقصى X مليون" → max; "من/أكثر من" → min;
-        # a bare number with "ميزانية/بودج" → max; otherwise max too
-        # (users state ceilings far more often than floors).
+        # Ceiling words first (Arabic "أقل من"/"بحد أقصى" and English
+        # "under/less than"): the floor pattern below also ends in
+        # "من" (from), which the trailing "من" of "أقل من" (less than)
+        # would otherwise match — negation must win.
         prefix = text[max(0, match.start() - 12) : match.start()]
-        if re.search(r"من\s*$|أكثر|فوق|above|from|over", prefix):
+        if re.search(
+            r"أقل|اكبر بس|بحد أقص|لا تزيد|لا تزيدى|تحت|اقل من|under|"
+            r"less|maximum|max|up to|حتى",
+            prefix,
+            re.I,
+        ):
+            updates["budget_max_egp"] = amount
+        elif re.search(r"من\s*$|أكثر|اكثر|فوق|above|from|over|more", prefix):
             updates["budget_min_egp"] = amount
         else:
+            # A bare number with "ميزانية/بودج" → max; otherwise max too
+            # (users state ceilings far more often than floors).
             updates["budget_max_egp"] = amount
 
     bed = _BEDROOMS_RE.search(text)
@@ -139,9 +195,47 @@ def extract_criteria_heuristic(message: str) -> dict[str, Any]:
         updates["bedrooms_min"] = rooms
         updates["bedrooms_max"] = rooms
 
-    areas = [a for a in _AREA_WORDS if a in text or a in message]
-    if areas:
-        updates["compounds"] = areas  # db_search resolves display names
+    bath = _BATHROOMS_RE.search(text)
+    if bath:
+        baths = int(bath.group(1))
+        updates["bathrooms_min"] = baths
+        updates["bathrooms_max"] = baths
+
+    size = _SIZE_RE.search(text)
+    if size:
+        sqm = int(float(size.group(1).replace(",", ".")))
+        updates["size_min_m2"] = max(0, sqm - 10)  # a little tolerance
+        updates["size_max_m2"] = sqm + 10
+
+    year = _DELIVERY_YEAR_RE.search(text)
+    if year and 2020 <= int(year.group(1)) <= 2100:
+        updates["delivery_year_min"] = int(year.group(1))
+        updates["delivery_year_max"] = int(year.group(1))
+
+    for word, canonical in _FINISHING_WORDS:
+        if word in text or word.lower() in text.lower():
+            updates.setdefault("finishing", [])
+            if canonical not in updates["finishing"]:
+                updates["finishing"].append(canonical)
+            break  # one finishing word is signal enough
+
+    # Area words route to their own slot (city words through cities —
+    # M7: the compounds slot can only match compound rows).
+    for word, slot in _AREA_WORDS:
+        if word in text or word in message:
+            updates.setdefault(slot, [])
+            if word not in updates[slot]:
+                updates[slot].append(word)
+
+    down = _DOWN_PAYMENT_RE.search(text)
+    if down:
+        value = float(down.group(1).replace(",", "."))
+        unit = down.group(2)
+        if unit in ("مليون", "مليونين", "ملايين", "million", "m"):
+            value *= 1_000_000
+        elif unit in ("k", "الف", "ألف"):
+            value *= 1_000
+        updates["down_payment_max_egp"] = int(value)
 
     if re.search(r"ريسيل|resale|باقي فوق|سوق ثانوي", message, re.I):
         updates["resale"] = True
@@ -187,21 +281,27 @@ def _sanitize_model_criteria(raw: Any) -> dict[str, Any]:
     types are intersected with the canonical vocabulary, budgets clamped
     to positive integers, and unknown keys dropped.
     """
-    from src.db.search import PROPERTY_TYPES
+    from src.db.search import FINISHINGS, PROPERTY_TYPES
 
     if not isinstance(raw, dict):
         return {}
     clean: dict[str, Any] = {}
     for key in (
         "budget_min_egp", "budget_max_egp", "bedrooms_min", "bedrooms_max",
+        "bathrooms_min", "bathrooms_max", "size_min_m2", "size_max_m2",
+        "delivery_year_min", "delivery_year_max", "down_payment_max_egp",
         "property_types", "compounds", "cities", "governorates", "resale",
-        "payment_scheme",
+        "payment_scheme", "finishing",
     ):
         value = raw.get(key)
         if value is None:
             continue
-        if key in ("budget_min_egp", "budget_max_egp", "bedrooms_min",
-                   "bedrooms_max"):
+        if key in (
+            "budget_min_egp", "budget_max_egp", "bedrooms_min",
+            "bedrooms_max", "bathrooms_min", "bathrooms_max",
+            "size_min_m2", "size_max_m2", "delivery_year_min",
+            "delivery_year_max", "down_payment_max_egp",
+        ):
             try:
                 number = int(value)
             except (TypeError, ValueError):
@@ -215,11 +315,15 @@ def _sanitize_model_criteria(raw: Any) -> dict[str, Any]:
             ]
             if types:
                 clean[key] = types
-        elif key == "payment_scheme":
+        elif key in ("payment_scheme", "finishing"):
+            allowed = (
+                ("cash", "installments", "cash_or_installments")
+                if key == "payment_scheme"
+                else FINISHINGS
+            )
             schemes = [
                 s for s in (value if isinstance(value, list) else [value])
-                if isinstance(s, str)
-                and s in ("cash", "installments", "cash_or_installments")
+                if isinstance(s, str) and s in allowed
             ]
             if schemes:
                 clean[key] = schemes

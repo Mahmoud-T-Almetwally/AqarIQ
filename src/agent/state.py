@@ -65,11 +65,23 @@ class Criteria(BaseModel):
     property_types: list[str] = Field(default_factory=list)
     bedrooms_min: int | None = None
     bedrooms_max: int | None = None
+    bathrooms_min: int | None = None
+    bathrooms_max: int | None = None
     compounds: list[str] = Field(default_factory=list)
     cities: list[str] = Field(default_factory=lambda: list[str]())
     governorates: list[str] = Field(default_factory=list)
     resale: bool | None = None
     payment_scheme: list[str] = Field(default_factory=lambda: list[str]())
+    # Long-tail slots the filter contract supports (M6): users say
+    # "200 meter" / "3 حمامات" / "تسليم 2027" / "مقدم 2 مليون" and the
+    # criteria must capture them, or the search silently ignores words
+    # the user believes filtered it.
+    size_min_m2: int | None = None
+    size_max_m2: int | None = None
+    delivery_year_min: int | None = None
+    delivery_year_max: int | None = None
+    down_payment_max_egp: int | None = None
+    finishing: list[str] = Field(default_factory=lambda: list[str]())
 
     def is_minimally_searchable(self) -> bool:
         """True when a db_search run would not be a full-table scan.
@@ -88,6 +100,13 @@ class Criteria(BaseModel):
             or self.governorates
             or self.bedrooms_min
             or self.bedrooms_max
+            or self.bathrooms_min
+            or self.bathrooms_max
+            or self.size_min_m2
+            or self.size_max_m2
+            or self.delivery_year_min
+            or self.delivery_year_max
+            or self.finishing
             or self.resale is not None
             or self.payment_scheme
         )
@@ -103,23 +122,41 @@ class Criteria(BaseModel):
         Survey answers and re-statements are additive by design — "في
         القاهرة الجديدة" after "ميزانية ٥ مليون" should narrow, not
         reset. A caller clears a slot by passing ``None`` explicitly
-        through ``model_copy(update=...)`` semantics instead.
+        through ``model_copy(update=...)`` semantics instead. Unknown
+        keys are stored as-is: the ``extra="allow"`` contract means
+        long-tail slots accumulate without model churn.
         """
         data = self.__dict__
+        extras = self.model_extra or {}
         for key, value in updates.items():
-            if key not in data and key not in self.model_fields:
-                continue  # unknown slot: extra fields land via extra="allow"
-            existing = data.get(key)
+            known = key in data or key in self.model_fields
+            if not known and key not in extras:
+                # Unknown slot: keep it (extra="allow") so long-tail
+                # criteria ride along until the model learns them.
+                extras[key] = value
+                continue
+            existing = data.get(key, extras.get(key))
             if isinstance(existing, list) and isinstance(value, list):
                 merged = list(existing)
                 for item in value:
                     if item not in merged:
                         merged.append(item)
-                data[key] = merged
-            elif value is not None or key not in data:
-                data[key] = value
+                self._set_slot(key, merged, known)
+            elif value is not None:
+                self._set_slot(key, value, known)
             else:
-                data[key] = value
+                # None from an unknown extra clears it; a None for a
+                # declared field keeps the current value (explicit
+                # clears go through model_copy semantics).
+                if not known:
+                    extras.pop(key, None)
+
+    def _set_slot(self, key: str, value: Any, known: bool) -> None:
+        if known:
+            self.__dict__[key] = value
+        else:
+            extras = self.model_extra or {}
+            extras[key] = value
 
 
 @dataclass
@@ -152,7 +189,10 @@ class AgentState:
         return self.seq
 
     def push_history(self, role: str, content: str) -> HistoryMessage:
-        """Append one turn, applying the rolling-window bound."""
+        """Append one turn, applying the rolling-window bound. The seq
+        advances per *turn* (user + assistant share it — the monotonic
+        number the snapshot persists and resume restores)."""
+        self.advance_seq()
         message = HistoryMessage(role=role, content=content[:8000], seq=self.seq)
         self.history.append(message)
         if len(self.history) > self._max_history():

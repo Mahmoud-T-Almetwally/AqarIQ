@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from src.core.logging import get_logger
-from src.etl.contracts import CleanListing
+from src.etl.contracts import CleanListing, finalize_hashes
 from src.etl.deduplicator import deduplicate
 from src.etl.extractor import ExtractionCache, enrich_missing, run_llm_extraction
 from src.etl.flags import EXPECTED_FLAG_COUNTS, STATS_EXCLUDED_FLAGS
@@ -294,6 +294,23 @@ def run_pipeline(
         if len(cache):
             listings = _apply_extraction_cache(listings, cache)
     listings = _rederive_completion(listings)
+    # Stage-6 fills (down payment, tenor, finishing, delivery year) must
+    # flow through the same financial rules the pre-enrichment values
+    # got — otherwise an extracted down payment skips the placeholder
+    # floor and monthly_payment_egp stays NULL whenever its terms came
+    # from enrichment. Re-running the per-row rules is idempotent for
+    # already-processed values (flags de-duplicate, conversions are
+    # no-ops on EGP rows, currency is already "EGP").
+    listings = [apply_financial_rules(listing) for listing in listings]
+    # The idempotency hash covers what the database stores, so it is
+    # recomputed *after* the last stage that modifies hashed fields:
+    # finalize_hashes at stage 4 froze a digest that stages 5-6 then
+    # invalidated (USD conversion, placeholder floors, enrichment
+    # fills) — re-seed identity was carried by the blind upsert, not
+    # the hash. Recomputing here restores the documented invariant
+    # ("a mapping fix changes the hash exactly when it changes what
+    # the database stores").
+    listings = [finalize_hashes(listing) for listing in listings]
     if checkpoints:
         _write_checkpoint(
             out_dir / "06_enriched.jsonl.gz",

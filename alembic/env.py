@@ -96,14 +96,21 @@ async def run_async_migrations() -> None:
     """The async recipe: connect with the app's asyncpg engine and run
     migrations inside one transaction per migration file."""
     configuration = config.get_section(config.config_ini_section, {})
-    configuration["sqlalchemy.url"] = resolve_database_url().render_as_string(
-        hide_password=False
-    )
+    url = resolve_database_url().render_as_string(hide_password=False)
+    configuration["sqlalchemy.url"] = url
+    # SSL is required for Neon (rediss/https-style cloud URLs) but must
+    # not be forced on a plain local Postgres (L22): derive it from the
+    # URL, with an env override for odd setups.
+    import os as _os
+    ssl_mode = _os.environ.get("ALEMBIC_DB_SSL")
+    if ssl_mode is None:
+        ssl_mode = "require" if "sslmode=require" in url or url.startswith("rediss") else None
+    connect_args = {"ssl": ssl_mode} if ssl_mode else {}
     connectable = async_engine_from_config(
         configuration,
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
-        connect_args={"ssl": "require"}
+        connect_args=connect_args,
     )
 
     async with connectable.connect() as connection:

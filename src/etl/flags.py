@@ -46,10 +46,10 @@ class Flag(StrEnum):
     of an off-plan unit; status re-derived to off_plan (468 expected)."""
 
     PLOT_LT_SIZE = "plot_lt_size"
-    """Plot size below built-up area; both values kept (305 expected)."""
+    """Plot size below built-up area; both values kept (231 expected in the snapshot; earlier runs measured 305 — the enforced range is in EXPECTED_FLAG_COUNTS)."""
 
     ZERO_BEDROOM_RESIDENTIAL = "zero_bedroom_residential"
-    """Apartment/chalet with 0 bedrooms, non-studio (155 expected)."""
+    """Apartment/chalet with 0 bedrooms, non-studio (160-166 enforced; earlier runs measured 155 — see EXPECTED_FLAG_COUNTS)."""
 
     MISSING_SIZE = "missing_size"
     """No size captured; excluded from price-per-m2 math (1 expected)."""

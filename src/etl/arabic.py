@@ -171,6 +171,17 @@ def word_numerals_to_digits(text: str) -> str:
             elif t in _HALF and last_scale > 1:
                 total += last_scale * 0.5  # "ونص" attached form
                 j += 1
+            elif (
+                t == _AND
+                and j + 2 < n
+                and tokens[j + 1] in _HALF
+                and tokens[j + 2] in _SCALES
+            ):
+                # Spaced half form "واحد و نص مليون": the pending number
+                # (1) gains its half before the upcoming scale (L1: the
+                # old parser emitted "1 و 500000").
+                current += 0.5
+                j += 2
             elif t == _AND and j + 1 < n and _continues_number(tokens[j + 1]):
                 j += 1
             else:

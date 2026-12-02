@@ -68,6 +68,24 @@ def build_filters(
     if criteria.get("bedrooms_max") is not None:
         payload["bedrooms_max"] = criteria["bedrooms_max"]
 
+    # Long-tail slots (M6): bathrooms, size, delivery year, down
+    # payment — each a first-class filter-contract field, so the
+    # projection is a straight copy of the sanitized values.
+    if criteria.get("bathrooms_min") is not None:
+        payload["bathrooms_min"] = criteria["bathrooms_min"]
+    if criteria.get("bathrooms_max") is not None:
+        payload["bathrooms_max"] = criteria["bathrooms_max"]
+    if criteria.get("size_min_m2") is not None:
+        payload["size_min_m2"] = criteria["size_min_m2"]
+    if criteria.get("size_max_m2") is not None:
+        payload["size_max_m2"] = criteria["size_max_m2"]
+    if criteria.get("delivery_year_min") is not None:
+        payload["delivery_year_min"] = criteria["delivery_year_min"]
+    if criteria.get("delivery_year_max") is not None:
+        payload["delivery_year_max"] = criteria["delivery_year_max"]
+    if criteria.get("down_payment_max_egp") is not None:
+        payload["down_payment_max"] = criteria["down_payment_max_egp"]
+
     # Location slots: compounds/cities/governorates arrive as display
     # names; the filter contract accepts both key and display forms and
     # normalizes them the same way the read API does.

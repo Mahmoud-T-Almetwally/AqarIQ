@@ -57,6 +57,7 @@ from src.agent.blocks import (
 )
 from src.agent.guardrails import (
     BLOCK_RESPONSE_MD,
+    BLOCK_RESPONSE_MD_AR,
     Guardrails,
 )
 from src.agent.intent import IntentResult, IntentRouter
@@ -121,11 +122,13 @@ class AgentGraph:
         guardrails: Guardrails,
         on_event: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
         pre_tool_hook: PreToolHook | None = None,
+        refund_tool_hook: PreToolHook | None = None,
     ) -> None:
         self._router = intent_router
         self._guardrails = guardrails
         self._on_event = on_event
         self._pre_tool_hook = pre_tool_hook
+        self._refund_tool_hook = refund_tool_hook
 
     async def _emit(self, event: str, data: dict[str, Any]) -> None:
         if self._on_event is not None:
@@ -157,13 +160,22 @@ class AgentGraph:
         """
         started = time.monotonic()
         result = TurnResult()
+        language = detect_language(user_message)
 
         # ── 1. Guardrail ───────────────────────────────────────────
         verdict = await self._guardrails.screen_with_classifier(user_message)
         if not verdict.allowed:
             state.push_history(ROLE_USER, user_message)
-            block = TextBlock(md=BLOCK_RESPONSE_MD).model_dump()
-            state.push_history(ROLE_ASSISTANT, BLOCK_RESPONSE_MD)
+            # Language-matched refusal (M5): Arabic messages get the
+            # Arabic wording — a refusal the user cannot read is a dead
+            # end, not a guardrail answer.
+            refusal = (
+                BLOCK_RESPONSE_MD_AR
+                if detect_language(user_message) == "ar"
+                else BLOCK_RESPONSE_MD
+            )
+            block = TextBlock(md=refusal).model_dump()
+            state.push_history(ROLE_ASSISTANT, refusal)
             result.blocks = [block]
             await self._emit_block(block)
             return result
@@ -187,25 +199,33 @@ class AgentGraph:
         result.intent_source = intent_result.source
         state.intent_confidence = 1.0 - intent_result.ambiguity
 
-        # Survey answers resume the state machine (§4).
-        if (
-            intent_result.intent == "survey_response"
-            and state.phase == PHASE_AWAITING_CRITERIA
-            and state.pending_survey
-        ):
+        # Survey answers resume the state machine (§4). Both entry
+        # paths land here: the free-text path with intent survey_response
+        # (heuristic/model routed), and the structured endpoint whose
+        # intent_hint already names the destination (property_search /
+        # chitchat) — in that case the API has applied the answers to
+        # the criteria and the resume block only clears the survey state.
+        is_survey_resume = (
+            state.phase == PHASE_AWAITING_CRITERIA and state.pending_survey
+        )
+        if is_survey_resume and intent_result.intent == "survey_response":
             updates = apply_survey_answers(
                 state, _survey_answer_payload(message, state)
             )
             if updates:
                 intent_result.criteria_updates.update(updates)
-            state.phase = PHASE_COMPLETE
-            state.pending_survey = None
             # Answering the survey implies the user wants the search.
             intent_result.intent = (
                 "property_search"
                 if state.criteria.is_minimally_searchable()
                 else "chitchat"
             )
+        if is_survey_resume:
+            # Idempotent re-merge (the structured endpoint already
+            # folded its answers in): scalar overwrites are stable and
+            # list unions converge, so applying twice is a no-op.
+            state.phase = PHASE_COMPLETE
+            state.pending_survey = None
 
         state.criteria.merge(intent_result.criteria_updates or {})
         # The routing decision is final now (the resume block above may
@@ -247,7 +267,9 @@ class AgentGraph:
                         {"tool": tool_name, "status": "quota_exceeded", "ms": 0},
                     )
                     limit_block = TextBlock(
-                        md=_quota_refusal_text(tool_name, error)
+                        md=_quota_refusal_text(
+                            tool_name, error, language=language
+                        )
                     ).model_dump()
                     blocks.append(limit_block)
                     await self._emit_block(limit_block)
@@ -261,10 +283,20 @@ class AgentGraph:
                     continue
 
             event = await self._run_one_tool(
-                context, state, tool_name, message, intent_result
+                context, state, tool_name, message, intent_result,
+                language=language,
             )
             if event is None:
                 continue
+            # A quota-gated tool that failed outright refunds its unit
+            # (L12): the gate charged before the run; a hard failure
+            # means the user paid for nothing.
+            if (
+                event["data"].get("status") == "error"
+                and self._refund_tool_hook is not None
+                and tool_name in QUOTA_GATED_TOOLS
+            ):
+                await self._refund_tool_hook(tool_name)
             result.tool_events.append(event["data"])
             tool_outputs.append(event["tool_output"])
             result.llm_calls += event["llm_calls"]
@@ -307,7 +339,7 @@ class AgentGraph:
             state.push_history(ROLE_ASSISTANT, synthesis_md)
         else:
             # LLM unavailable: the artifacts speak for themselves.
-            fallback = _artifacts_fallback_text(blocks)
+            fallback = _artifacts_fallback_text(blocks, language=language)
             blocks.insert(0, TextBlock(md=fallback).model_dump())
             state.push_history(ROLE_ASSISTANT, fallback)
 
@@ -337,6 +369,8 @@ class AgentGraph:
         tool_name: str,
         message: str,
         intent: IntentResult,
+        *,
+        language: str = "en",
     ) -> dict[str, Any] | None:
         """Run one tool; returns the SSE event + its blocks + outputs,
         or ``None`` when the tool failed (failure block already built)."""
@@ -380,10 +414,16 @@ class AgentGraph:
             }
         except LLMError as error:
             # LLM-backed tool (report_gen without a pool, all models
-            # spent): degrade to an explanatory block, keep the chat.
+            # spent): degrade to an explanatory block, keep the chat —
+            # the same posture as ToolError (§5 degradation table: the
+            # user hears what failed and what still works, never
+            # silence).
             logger.warning(
                 "agent.tool_llm_failed", tool=tool_name, code=error.code
             )
+            block = TextBlock(
+                md=_llm_tool_failure_text(tool_name, language=language)
+            ).model_dump()
             await self._emit(
                 "tool_end",
                 {
@@ -392,7 +432,19 @@ class AgentGraph:
                     "ms": int((time.monotonic() - started) * 1000),
                 },
             )
-            return None
+            await self._emit_block(block)
+            return {
+                "data": {
+                    "tool": tool_name,
+                    "status": "error",
+                    "ms": int((time.monotonic() - started) * 1000),
+                },
+                "blocks": [block],
+                "tool_output": {"tool": tool_name, "result": None},
+                "llm_calls": 0,
+                "model": None,
+                "provider": None,
+            }
 
         ms = int((time.monotonic() - started) * 1000)
         blocks = _blocks_from_tool_output(tool_name, output)
@@ -495,10 +547,19 @@ def _survey_lead_in(message: str) -> str:
     return "I'd like to narrow this down before searching — a few quick questions:"
 
 
-def _quota_refusal_text(tool_name: str, error: RateLimitExceededError) -> str:
-    """Conversational wording for a per-user quota refusal (§5)."""
+def _quota_refusal_text(
+    tool_name: str, error: RateLimitExceededError, *, language: str = "en"
+) -> str:
+    """Conversational wording for a per-user quota refusal (§5),
+    in the user's language (M5)."""
     limit = error.details.get("limit")
     if tool_name == "report_gen":
+        if language == "ar":
+            return (
+                f"وصلت للحد اليومي لتوليد التقارير ({limit} في اليوم)"
+                if limit
+                else "وصلت للحد اليومي لتوليد التقارير"
+            ) + " — باقي النتائج شغالة زي الفل. جرّب بكرة، أو اطلب جراف أو بحث في الأثناء."
         return (
             "You've reached your daily report-generation limit"
             f" ({limit} per day)" if limit else
@@ -507,12 +568,50 @@ def _quota_refusal_text(tool_name: str, error: RateLimitExceededError) -> str:
             ". Your other results are unaffected — try again tomorrow, or "
             "ask for a chart or a search in the meantime."
         )
+    if language == "ar":
+        return "وصلت للحد اليومي للخدمة دي. جرّب تاني بكرة."
     return "You've reached the daily limit for this action. Try again tomorrow."
 
 
-def _artifacts_fallback_text(blocks: list[dict[str, Any]]) -> str:
-    """Textual lead-in when synthesis is unavailable but artifacts exist."""
+def _llm_tool_failure_text(tool_name: str, *, language: str = "en") -> str:
+    """User-visible wording when an LLM-backed tool fails outright
+    (no pool configured, or every model in its chain spent) — §5."""
+    if language == "ar":
+        if tool_name == "report_gen":
+            return (
+                "مقدرتش أجهّز التقرير دلوقتي — خدمة التحليل مش متاحة "
+                "مؤقتًا. البحث والجرافات شغالين، جرّب التقرير بعد شوية."
+            )
+        return (
+            "الطلب ده محتاج خدمة التحليل، وهي مش متاحة مؤقتًا. جرّب بعد "
+            "شوية — البحث والجرافات شغالين."
+        )
+    if tool_name == "report_gen":
+        return (
+            "I couldn't generate the report right now — the analysis "
+            "service is temporarily unavailable. Search and market "
+            "charts still work; try the report again in a little while."
+        )
+    return (
+        "That request needs the analysis service, which is temporarily "
+        "unavailable. Try again shortly — search and charts still work."
+    )
+
+
+def _artifacts_fallback_text(
+    blocks: list[dict[str, Any]], *, language: str = "en"
+) -> str:
+    """Textual lead-in when synthesis is unavailable but artifacts
+    exist — in the user's language (M5)."""
     kinds = [b.get("type") for b in blocks]
+    if language == "ar":
+        if "properties" in kinds:
+            return "دي النتائج اللي لقيتها — الوحدات المطابقة تحت."
+        if "chart" in kinds:
+            return "ده جراف اتجاهات السوق."
+        if "report" in kinds:
+            return "تقرير السوق جاهز تحت."
+        return "دي النتائج."
     if "properties" in kinds:
         return "Here's what I found — the matching properties are below."
     if "chart" in kinds:

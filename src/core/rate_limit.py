@@ -202,6 +202,38 @@ class ChatRateLimiter:
             remaining[spec.window] = max(0, limit - count)
         return remaining
 
+    async def refund(self, action: str, user_key: str) -> None:
+        """Give back one unit of every window (best effort).
+
+        Used when an action was metered but never delivered — a report
+        generation whose tool failed outright (L12): the user must not
+        lose budget for a report they never received. Never raises past
+        a Redis outage (the counter is then already failing open).
+        """
+        specs = self._specs_for(action)
+        now = self._clock()
+        for spec in specs:
+            bucket = _window_start(spec.window, now)
+            key = self._bucket_key(spec, user_key, bucket)
+            if self._redis is not None:
+                try:
+                    raw = await self._redis.get(key)
+                    if raw is not None and int(raw) > 0:
+                        await self._redis.set(
+                            key, str(int(raw) - 1),
+                            ttl_seconds=spec.ttl_seconds,
+                        )
+                except Exception:  # noqa: BLE001 - refund is best-effort
+                    return
+            else:
+                current = self._memory._counts.get(
+                    (spec.id, user_key, spec.window, bucket), 0
+                )
+                if current > 0:
+                    self._memory._counts[
+                        (spec.id, user_key, spec.window, bucket)
+                    ] = current - 1
+
     async def remaining(self, action: str, user_key: str) -> dict[str, int]:
         """Remaining budget per window without consuming anything."""
         specs = self._specs_for(action)

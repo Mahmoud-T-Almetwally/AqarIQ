@@ -33,6 +33,13 @@ from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from src.core.exceptions import ConfigurationError
 
+# The per-message attachment bound — one source of truth shared by the
+# DB check constraint (models.py imports this constant), the request
+# schema and the enforced policy: three independent copies drift
+# (audit M8). Lives here (the leaf module) so both db and api can
+# import it without a cycle.
+MAX_CHAT_ATTACHMENTS = 3
+
 
 class Environment(str, Enum):
     LOCAL = "local"
@@ -144,7 +151,10 @@ class Settings(BaseSettings):
     # Jev intent-router provider (vLLM-SR).
     sr_api_key: SecretStr | None = None
     sr_base_url: str | None = None
-    sr_router_model: str = "vllm-sr/d3-turbo"
+    # d3-ultra per the decision table (§6): its quota headroom fits the
+    # intent router's one-call-per-message load; d3-turbo remains the
+    # env override for tighter quotas.
+    sr_router_model: str = "vllm-sr/d3-ultra"
 
     llm_timeout_seconds: float = 30.0
     llm_max_retries: int = 2
@@ -402,7 +412,11 @@ class Settings(BaseSettings):
     # ------------------------------------------------------------------
     # Chat file attachments (strictly bounded, stored compressed in lake)
     # ------------------------------------------------------------------
-    chat_max_attachments_per_message: int = 2
+    # Per-message cap deliberately matches the DB check constraint and
+    # the request schema (models.MAX_CHAT_ATTACHMENTS = 3): one source
+    # of truth per bound — a DB constraint above the policy would be a
+    # trap for anyone tuning the limits (audit M8).
+    chat_max_attachments_per_message: int = MAX_CHAT_ATTACHMENTS
     chat_max_attachments_per_chat: int = 6
     chat_max_attachment_bytes: int = 2 * 1024 * 1024  # 2 MiB per file
     chat_allowed_attachment_extensions: Annotated[list[str], NoDecode] = Field(

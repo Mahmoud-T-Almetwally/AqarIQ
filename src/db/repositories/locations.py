@@ -116,9 +116,14 @@ class LocationsRepository:
 
         # City-level totals = sum of the city's own row (compound IS NULL)
         # and all its compound rows; governorate totals sum their cities.
+        # A governorate-only row (city IS NULL) must not spawn its own
+        # null-city node in the tree (L4): its counts fold into the
+        # governorate total only.
         city_of: dict[tuple[str, str], int] = {}
         for loc in location_rows:
-            city_key = (loc.governorate, loc.city or "")
+            if loc.city is None:
+                continue
+            city_key = (loc.governorate, loc.city)
             city_of[city_key] = city_of.get(city_key, 0) + counts.get(loc.id, 0)
 
         tree: dict[str, Any] = {"governorates": [], "total_properties": 0}
@@ -129,7 +134,12 @@ class LocationsRepository:
                 loc.governorate,
                 {"governorate": loc.governorate, "property_count": 0, "cities": []},
             )
-            city_key = (loc.governorate, loc.city or "")
+            if loc.city is None:
+                # Governorate-only row (no city): counts roll up, no node.
+                gov["property_count"] += counts.get(loc.id, 0)
+                tree["total_properties"] += counts.get(loc.id, 0)
+                continue
+            city_key = (loc.governorate, loc.city)
             if loc.compound is None:
                 city = cities.setdefault(
                     city_key,
@@ -189,10 +199,17 @@ class LocationsRepository:
         if cached is not None:
             return cached
         try:
+            # is_active filter keeps the count consistent with the tree
+            # and autocomplete (M10): one location, one number, every
+            # endpoint.
             row = (
                 await self._session.execute(
                     select(Location, func.count(Property.id))
-                    .outerjoin(Property, Property.location_id == Location.id)
+                    .outerjoin(
+                        Property,
+                        (Property.location_id == Location.id)
+                        & Property.is_active.is_(True),
+                    )
                     .where(Location.id == location_id)
                     .group_by(Location.id)
                 )
@@ -219,7 +236,15 @@ class LocationsRepository:
         return payload
 
     async def boundary(self, location_id: int) -> dict[str, Any]:
-        """GeoJSON Feature with the compound's polygon (404 when none)."""
+        """GeoJSON Feature with the compound's polygon (404 when none).
+
+        Cached like the tree and detail endpoints (API.md lists
+        boundary among the cached endpoints — L3): polygons change
+        only on re-seed, and a map pane refetches them on zoom.
+        """
+        cached = await self._cached(f"boundary:{location_id}")
+        if cached is not None:
+            return cached
         try:
             location = (
                 await self._session.execute(
@@ -239,7 +264,7 @@ class LocationsRepository:
                 f"Location {location_id} has no boundary polygon.",
                 details={"location_id": location_id},
             )
-        return {
+        payload = {
             "type": "Feature",
             "id": location.id,
             "geometry": geometry,
@@ -251,6 +276,9 @@ class LocationsRepository:
                 "name_normalized": location.name_normalized,
             },
         }
+        # 404s are not cached (a re-seed can add a polygon); hits are.
+        await self._store(f"boundary:{location_id}", payload)
+        return payload
 
     # ------------------------------------------------------------------
     # Autocomplete
@@ -268,6 +296,8 @@ class LocationsRepository:
             return []
         prefix = normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         try:
+            # is_active filter keeps counts consistent with the tree
+            # and detail (M10).
             rows = (
                 await self._session.execute(
                     select(
@@ -277,7 +307,11 @@ class LocationsRepository:
                             Location.name_normalized, normalized
                         ).label("score"),
                     )
-                    .outerjoin(Property, Property.location_id == Location.id)
+                    .outerjoin(
+                        Property,
+                        (Property.location_id == Location.id)
+                        & Property.is_active.is_(True),
+                    )
                     .where(
                         or_(
                             Location.name_normalized.ilike(f"{prefix}%", escape="\\"),

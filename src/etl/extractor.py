@@ -6,7 +6,7 @@ extractable cue. A deterministic regex tier runs first — cheap, testable,
 reproducible — and only the remainder ever goes to Groq: ``gpt-oss-120b``
 first, then ``qwen/qwen3.8-27b`` once the primary's daily token budget is
 spent (each model carries its own free-tier bucket — 8K tokens per minute,
-200K per day). Requests are batched 5 per call against a strict JSON
+200K per day). Requests are batched 5 per call (token-bounded under the 8K TPM window) against a prompt-declared JSON
 schema, results cached by ``text_hash`` so the frozen dataset pays for
 enrichment exactly once; at most ~1,300 requests worst case, a night or
 two per model inside the per-model budgets.

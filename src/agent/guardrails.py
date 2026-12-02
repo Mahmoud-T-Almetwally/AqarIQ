@@ -59,12 +59,20 @@ _UNSAFE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bhow to (build|make)\s+(a\s+)?(bomb|explosive)", re.I),
 )
 
-# Softened response used when a message is blocked.
+# Softened response used when a message is blocked. Bilingual (M5):
+# the product's primary audience is Arabic — a refusal the user cannot
+# read is not a refusal, it is a dead end.
 BLOCK_RESPONSE_MD = (
     "I can't act on that request. I'm AqarIQ's real-estate assistant — I can "
     "search properties, pull market stats and price trends, build charts, and "
     "generate market reports for the Egyptian market. How can I help with "
     "one of those?"
+)
+
+BLOCK_RESPONSE_MD_AR = (
+    "مشقدرش أنفذ الطلب ده. أنا مساعد عقاري IQ عقاري — أقدر أدوّر على "
+    "وحدات، أجيب متوسط الأسعار واتجاهات السوق، أرسم جرافات، وأجهّز "
+    "تقارير سوق للسوق المصري. أقدر أساعدك في إيه؟"
 )
 
 
@@ -104,8 +112,12 @@ class Guardrails:
         )
         if hit is None:
             return GuardrailVerdict(verdict=VERDICT_ALLOW)
-        # Strip the matched phrase; keep the rest of the user's message.
-        sanitized = hit.sub(" ", message)
+        # Strip *every* matching phrase (L5): a message carrying two
+        # different injection tells kept its second one when only the
+        # first pattern's match was removed.
+        sanitized = message
+        for pattern in _INJECTION_PATTERNS:
+            sanitized = pattern.sub(" ", sanitized)
         cleaned = re.sub(r"\s{2,}", " ", sanitized).strip()
         if not cleaned:
             return GuardrailVerdict(
@@ -177,6 +189,7 @@ def _get(data: Any, key: str) -> Any:
 
 __all__ = [
     "BLOCK_RESPONSE_MD",
+    "BLOCK_RESPONSE_MD_AR",
     "GuardrailVerdict",
     "Guardrails",
     "VERDICT_ALLOW",

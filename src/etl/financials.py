@@ -82,6 +82,10 @@ def apply_financial_rules(listing: CleanListing) -> CleanListing:
             down_payment = _q(down_payment * EGP_PER_USD)
         updates["price_egp"] = price
         updates["down_payment_egp"] = down_payment
+        # The stored amounts are now EGP — the currency field must say
+        # so, or the API reports an EGP number labeled USD (a double-
+        # conversion trap for any consumer that trusts the field).
+        updates["currency"] = "EGP"
         if Flag.CURRENCY_CONVERTED not in flags:
             flags.append(Flag.CURRENCY_CONVERTED)
 

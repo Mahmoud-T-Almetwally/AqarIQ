@@ -256,11 +256,12 @@ class PriceStats(BaseModel):
     max_price_per_m2: Decimal | str | None = None
     avg_price_per_m2: Decimal | str | None = None
     median_price_per_m2: Decimal | str | None = None
+    p90_price_per_m2: Decimal | str | None = None
 
     @field_serializer(
         "min_price", "max_price", "avg_price", "median_price", "p90_price",
         "min_price_per_m2", "max_price_per_m2", "avg_price_per_m2",
-        "median_price_per_m2", mode="plain",
+        "median_price_per_m2", "p90_price_per_m2", mode="plain",
     )
     @classmethod
     def _serialize_decimal(cls, value: Decimal | str | None) -> str | None:

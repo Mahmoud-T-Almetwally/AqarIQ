@@ -81,31 +81,51 @@ async def deep_health(request: Request, _: InternalAuthDep) -> dict[str, Any]:
 
 @router.post("/cache/clear")
 async def clear_cache(request: Request, _: InternalAuthDep) -> dict[str, Any]:
-    """Invalidate the response cache (after a re-seed).
+    """Invalidate the *response cache* (after a re-seed).
 
     Redis keys are namespaced ``rea:<env>:<kind>:<version>:…``; the
     version component is designed so a *bump* is the invalidation —
     old entries expire on their own TTL. For an explicit flush this
-    endpoint deletes the current environment's namespace keys via
-    SCAN (never ``FLUSH`` — the Upstash database may be shared).
+    endpoint deletes the current environment's **data-cache** keys
+    (``props:`` / ``locs:`` / ``stats:``) via SCAN — never ``FLUSH``
+    (the Upstash database may be shared), and never the whole
+    namespace: the rate-limit and quota buckets live there too and
+    must survive a re-seed.
     """
     redis = getattr(request.app.state, "redis", None)
     if redis is None:
         return {"status": "skipped", "reason": "redis_not_configured"}
     settings = request.app.state.settings
     namespace = settings.redis_namespace
-    removed = await _delete_namespace(redis.raw, namespace)
+    removed = 0
+    for prefix in _CACHE_KEY_PREFIXES:
+        removed += await _delete_prefix(redis.raw, namespace, prefix)
     logger.info("internal.cache_cleared", namespace=namespace, removed=removed)
-    return {"status": "ok", "namespace": namespace, "removed": removed}
+    return {
+        "status": "ok",
+        "namespace": namespace,
+        "removed": removed,
+        "prefixes": list(_CACHE_KEY_PREFIXES),
+    }
 
 
-async def _delete_namespace(raw: Any, namespace: str, *, batch: int = 500) -> int:
-    """SCAN + unlink every key under the namespace (Upstash-safe: no
-    KEYS, no FLUSHDB)."""
+# The response-cache key families (repository layer): every cached
+# entry lives under one of these kinds. Only these are scanned — the
+# same namespace also holds the ``chat:quota:*`` rate-limit buckets
+# and the LLM quota counters, and wiping those as a side effect of a
+# re-seed would silently reset every user's abuse windows (audit M12).
+_CACHE_KEY_PREFIXES = ("props:", "locs:", "stats:")
+
+
+async def _delete_prefix(raw: Any, namespace: str, prefix: str, *, batch: int = 500) -> int:
+    """SCAN + unlink every key under ``namespace:prefix`` (Upstash-safe:
+    no KEYS, no FLUSHDB, quota/ratelimit buckets untouched)."""
     removed = 0
     cursor: int | str = 0
     while True:
-        cursor, keys = await raw.scan(cursor=cursor, match=f"{namespace}:*", count=batch)
+        cursor, keys = await raw.scan(
+            cursor=cursor, match=f"{namespace}:{prefix}*", count=batch
+        )
         if keys:
             removed += int(await raw.unlink(*keys))
         if not cursor or int(cursor) == 0:

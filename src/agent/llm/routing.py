@@ -151,7 +151,7 @@ TASK_PROFILES: dict[str, TaskProfile] = {
         TaskProfile(
             "intent_routing",
             "Jev intent classification (single SR decision model).",
-            ("vllm-sr/d3-turbo",),
+            ("vllm-sr/d3-ultra",),
         ),
     )
 }
@@ -181,7 +181,7 @@ def resolve_chain(task: str, settings: Any) -> list[str]:
         raise ValueError(f"Unknown task profile {task!r}; valid: {valid}")
 
     if task == "intent_routing":
-        chain = [str(getattr(settings, "sr_router_model") or "vllm-sr/d3-turbo")]
+        chain = [str(getattr(settings, "sr_router_model") or "vllm-sr/d3-ultra")]
     else:
         setting_name = _SETTING_BY_TASK[task]
         assert setting_name is not None  # only intent_routing maps to None

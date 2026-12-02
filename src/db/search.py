@@ -54,7 +54,7 @@ from src.etl.arabic import normalize_name_key, normalize_text
 # Vocabulary constants (single import point for the API layer & docs)
 # ---------------------------------------------------------------------------
 
-# The 18 canonical property types of etl/vocab.py.
+# The 19 canonical property types of etl/vocab.py.
 PROPERTY_TYPES: frozenset[str] = frozenset(
     {
         "apartment", "studio", "duplex", "penthouse", "loft", "chalet", "roof",
@@ -792,10 +792,13 @@ def build_facets_select(
         ),
     }
 
-    # Compound facet needs the locations join (compound is not on properties).
-    compound_where = without(
-        governorates=None, cities=None, compounds=None, location_ids=None
-    )
+    # Compound facet: its own filter (the compound list) is cleared, but
+    # the sibling location constraints — city and governorate — stay
+    # active, so "compounds within New Cairo" does not degrade into
+    # "compounds across the whole country" (disjunctive semantics: each
+    # facet answers "what if I added this value on top of what is
+    # already selected?", minus only its own constraint).
+    compound_where = without(compounds=None, location_ids=None)
     facets["compound"] = (
         select(Location.compound, func.count(Property.id))
         .join(Property, Property.location_id == Location.id)
@@ -803,10 +806,10 @@ def build_facets_select(
         .group_by(Location.compound)
     )
 
-    # Governorate facet — the top of the UI drill-down.
-    governorate_where = without(
-        governorates=None, cities=None, compounds=None, location_ids=None
-    )
+    # Governorate facet: same rule — clear the governorate list only,
+    # keep the city/compound filters (choosing a city should narrow the
+    # governorate facet to that city's governorate, not the country).
+    governorate_where = without(governorates=None)
     facets["governorate"] = (
         select(Location.governorate, func.count(Property.id))
         .join(Property, Property.location_id == Location.id)
@@ -834,6 +837,9 @@ def build_price_stats_select(filters: PropertySearchFilters) -> Select:
         func.max(price_m2).label("max_price_per_m2"),
         func.avg(price_m2).label("avg_price_per_m2"),
         func.percentile_cont(0.5).within_group(price_m2).label("median_price_per_m2"),
+        # API.md documents p90 for price/m² too (M13) — same aggregate,
+        # same expression, one more label.
+        func.percentile_cont(0.9).within_group(price_m2).label("p90_price_per_m2"),
     ).where(*build_where(filters))
 
 
