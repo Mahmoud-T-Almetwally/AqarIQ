@@ -185,8 +185,17 @@ class TestCaching:
         repo = PropertiesRepository(sqlite_session, redis=redis)
         filters = PropertySearchFilters(offset=500)
         await repo.search(filters)
-        keys = await redis.raw.keys(f"{redis.namespace}:props:search:*")
+        # Keys are props:<version>:search:<hash> — the pattern spans the
+        # version segment, so this asserts a real absence (a
+        # version-blind pattern here matched nothing even on success,
+        # making the test vacuous).
+        keys = await redis.raw.keys(f"{redis.namespace}:props:*:search:*")
         assert keys == []  # shallow pages only, by is_cacheable()
+        # Positive control: the same search IS cached at a shallow
+        # offset — proving the pattern above would see a hit.
+        await repo.search(PropertySearchFilters())
+        keys = await redis.raw.keys(f"{redis.namespace}:props:*:search:*")
+        assert len(keys) == 1
 
 
 class TestErrorMapping:
@@ -361,7 +370,9 @@ class TestPriceStatsDecimalSerialization:
         finally:
             sqlite_session.execute = original_execute
         assert stats["min_price"] == "1000000"
-        keys = await redis.raw.keys(f"{redis.namespace}:props:pstats:*")
+        # Keys are props:<version>:pstats:<hash> — the pattern must
+        # span the version segment.
+        keys = await redis.raw.keys(f"{redis.namespace}:props:*:pstats:*")
         assert len(keys) == 1
         import json as _json
         cached = _json.loads(await redis.raw.get(keys[0]))
