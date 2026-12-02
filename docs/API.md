@@ -147,7 +147,7 @@ a warning is logged and the query executes.
 
 ## Verification
 
-* `python -m pytest` — 612 unit tests (SQL compilation, repositories
+* `python -m pytest` — 809 unit tests (SQL compilation, repositories
   over sqlite, endpoints over fake repositories, app wiring, auth).
 * `PYTHONPATH=. python scripts/smoke_core.py` — offline smoke incl. the
   API surface against fakes (CI parity).

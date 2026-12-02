@@ -11,3 +11,9 @@ A production-grade, AI-driven real estate platform tailored for the Egyptian mar
 | `Project-Description.md` | Architecture, infrastructure stack, ETL pipeline, roadmap |
 | `API.md` | The core read API (Phase 2: properties, locations, stats, internal) |
 | `Agent-LLM.md` | The agent/LLM groundwork: key rotation, usage telemetry, model tiering, `/internal/usage/*` |
+
+
+## Data pipeline (static dataset)
+The pipeline runs offline on a static scraped snapshot (portal IPs block
+data-center runners) — see `src/etl/pipeline.py` and `scripts/seed_db.py`.
+The RabbitMQ consumer and nightly workflows are deferred.
