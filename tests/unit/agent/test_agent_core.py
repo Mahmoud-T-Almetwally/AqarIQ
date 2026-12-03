@@ -285,6 +285,46 @@ class TestChatRateLimiter:
         with pytest.raises(ValueError):
             await limiter.check_and_increment("nonsense", "u")
 
+    async def test_refund_returns_unit_and_floors_at_zero(self):
+        settings = make_test_settings(rate_limit_messages_per_day=3)
+        limiter = ChatRateLimiter(settings)
+        await limiter.check_and_increment("messages", "u1")
+        await limiter.refund("messages", "u1")
+        assert (await limiter.remaining("messages", "u1"))["day"] == 3
+        # Refunding more than was consumed never goes negative.
+        await limiter.refund("messages", "u1")
+        assert (await limiter.remaining("messages", "u1"))["day"] == 3
+
+    async def test_refund_atomic_over_redis(self):
+        """The Lua path (N6): concurrent refunds each land exactly one
+        decrement — the read-then-SET version could lose decrements."""
+        settings = make_test_settings(
+            rate_limit_messages_per_hour=10, rate_limit_messages_per_day=50
+        )
+        # decode_responses matches make_redis_client's prod construction
+        # (the Lua DECR stores an int; readers assert str).
+        fake = FakeAsyncRedis(decode_responses=True)
+        redis = make_redis_client(settings, client=fake)
+        limiter = ChatRateLimiter(settings, redis=redis)
+        await limiter.check_and_increment("messages", "u1")
+        # Simulate 5 metered-but-undelivered actions on top of the one
+        # real increment: the counter is 6 before the refund storm. The
+        # set goes through the namespaced helper so the value stays a
+        # str (the raw client runs decode_responses=True in prod; this
+        # fake was built without it, and _current_count asserts str).
+        key = limiter._bucket_key(
+            limiter._specs_for("messages")[1], "u1",
+            int(limiter._clock() // 86400 * 86400),
+        )
+        await redis.set(key, "6", ttl_seconds=86400)
+        for _ in range(5):
+            await limiter.refund("messages", "u1")
+        assert (await limiter.remaining("messages", "u1"))["day"] == 49
+        # Floor: refunds past zero stay at zero (counter reads 1, not -4).
+        for _ in range(10):
+            await limiter.refund("messages", "u1")
+        assert (await limiter.remaining("messages", "u1"))["day"] == 50
+
 
 # ---------------------------------------------------------------------------
 # RRF (semantic fusion)
@@ -668,6 +708,94 @@ class TestRegistry:
             "db_search", "stats_search", "chart_gen",
             "report_gen", "semantic_search", "survey_gen",
         }
+
+
+class TestResolveLocationIds:
+    """L14: similarity dominance decides, not top-by-count."""
+
+    def _make_factory(self, suggestions_by_word):
+        """Patch stats_search's LocationsRepository with a fake whose
+        autocomplete answers from ``suggestions_by_word``; returns the
+        session factory (the patch stays until the test restores it)."""
+        import src.agent.tools.stats_search as stats_module
+
+        class _Repo:
+            def __init__(self, _session=None):
+                pass
+
+            async def autocomplete(self, query, *, limit=10):
+                return suggestions_by_word.get(query, [])[:limit]
+
+        class _Factory:
+            def __call__(self):
+                return self
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+        stats_module.LocationsRepository = _Repo
+        return _Factory()
+
+    async def test_dominant_match_resolves(self):
+        from src.agent.tools.stats_search import resolve_location_ids
+
+        factory = self._make_factory({
+            "zayed": [
+                {"id": 7, "name_normalized": "sheikh zayed",
+                 "score": 0.9, "property_count": 10},
+                {"id": 9, "name_normalized": "zayed towers",
+                 "score": 0.3, "property_count": 900},
+            ]
+        })
+        import src.agent.tools.stats_search as stats_module
+        original = stats_module.LocationsRepository
+        try:
+            context = _context(session_factory=factory)
+            ids, matched = await resolve_location_ids(context, ["zayed"])
+        finally:
+            stats_module.LocationsRepository = original
+        assert ids == [7]  # similarity beats the 900-listing runner-up
+
+    async def test_ambiguous_word_is_skipped(self):
+        from src.agent.tools.stats_search import resolve_location_ids
+
+        factory = self._make_factory({
+            "zayed": [
+                {"id": 7, "name_normalized": "sheikh zayed",
+                 "score": 0.6, "property_count": 10},
+                {"id": 9, "name_normalized": "zayed regency",
+                 "score": 0.55, "property_count": 900},
+            ]
+        })
+        import src.agent.tools.stats_search as stats_module
+        original = stats_module.LocationsRepository
+        try:
+            context = _context(session_factory=factory)
+            ids, matched = await resolve_location_ids(context, ["zayed"])
+        finally:
+            stats_module.LocationsRepository = original
+        assert ids == [] and matched == []
+
+    async def test_unambiguous_word_with_single_candidate(self):
+        from src.agent.tools.stats_search import resolve_location_ids
+
+        factory = self._make_factory({
+            "marassi": [
+                {"id": 5, "name_normalized": "marassi",
+                 "score": 0.8, "property_count": 3},
+            ]
+        })
+        import src.agent.tools.stats_search as stats_module
+        original = stats_module.LocationsRepository
+        try:
+            context = _context(session_factory=factory)
+            ids, matched = await resolve_location_ids(context, ["marassi"])
+        finally:
+            stats_module.LocationsRepository = original
+        assert ids == [5] and matched[0]["name_normalized"] == "marassi"
 
 
 # ---------------------------------------------------------------------------

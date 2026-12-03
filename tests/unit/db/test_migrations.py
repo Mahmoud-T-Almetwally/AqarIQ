@@ -156,10 +156,15 @@ class TestModelsMatchMigrations:
                     ), f"{table_name}.{constraint.name}"
 
     def test_check_constraint_names_exact(self, upgrade_sql):
-        """Drift guard (audit H2): constraint names must match the ORM's
-        NAMING_CONVENTION exactly — 0005 created its check constraint
-        under a bare name and 0007 renames it; a bare substring match
-        (``"limit" in sql``) would never catch either drift."""
+        """Drift guard (audit H2, resolved): Alembic applies the target
+        metadata's NAMING_CONVENTION to op.create_check_constraint, so
+        the chain renders every check constraint under its convention
+        name (``ck_<table>_<column>``). A bare substring match
+        (``"limit" in sql``) would pass even if a future migration
+        created the constraint under a drifted bare name — this exact
+        match fails instead. (The round-1 claim that 0005 created a
+        bare name was refuted by rendering the SQL; no rename was
+        needed and 0007 does not exist.)"""
         for table_name, table in Base.metadata.tables.items():
             for constraint in table.constraints:
                 if constraint.__class__.__name__ == "CheckConstraint":

@@ -126,6 +126,11 @@ class FakeChatRepository:
             row["state"] = snapshot
             row["last_active_at"] = datetime.now(timezone.utc)
 
+    async def touch_session(self, session_id) -> None:
+        row = self.sessions.get(str(session_id))
+        if row is not None:
+            row["last_active_at"] = datetime.now(timezone.utc)
+
     async def count_session_attachments(self, session_id) -> int:
         return sum(
             len(m.get("attached_files") or [])
@@ -186,13 +191,31 @@ def _identity(user_key: str = "user1") -> ChatIdentity:
 
 
 class _FakeStorage:
-    """Minimal lake stand-in: list_keys/presence only."""
+    """Minimal lake stand-in: list_keys/presence + gz round-trip."""
 
     def __init__(self) -> None:
         self.keys: list[str] = []
+        self.stored: dict[str, bytes] = {}
 
     async def put_bytes(self, key: str, body: bytes) -> None:
         self.keys.append(key)
+        self.stored[key] = body
+
+    async def put_bytes_gz(
+        self, key: str, body: bytes, *, content_type: str = ""
+    ) -> bytes:
+        import gzip as _gzip
+
+        compressed = _gzip.compress(body)
+        self.keys.append(key)
+        self.stored[key] = compressed
+        return compressed
+
+    async def get_bytes_gz(self, key: str) -> bytes | None:
+        import gzip as _gzip
+
+        raw = self.stored.get(key)
+        return None if raw is None else _gzip.decompress(raw)
 
     async def list_keys(self, prefix: str = "", *, limit: int = 1000) -> list[str]:
         return [k for k in self.keys if k.startswith(prefix)][:limit]
@@ -298,7 +321,7 @@ class TestSessions:
 
     async def test_create_session_with_first_message_runs_turn(self, client):
         response = await client.post(
-            f"{API}/sessions", json={"message": "hello there"}
+            f"{API}/sessions", json={"message": "hello there", "stream": False}
         )
         assert response.status_code == 200
         body = response.json()
@@ -306,6 +329,35 @@ class TestSessions:
         assert body["envelope"]["blocks"]  # chitchat still answers
         # Both turns persisted: user question + assistant answer.
         assert client is not None
+
+    async def test_create_session_first_turn_streams(self, client):
+        """L11: the first turn streams like any other — session frame
+        first (the client cannot know the id otherwise), then the
+        normal event sequence."""
+        response = await client.post(
+            f"{API}/sessions",
+            json={"message": "شقة بحد أقصى ٥ مليون", "stream": True},
+        )
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        events = _parse_sse(response.text)
+        names = [name for name, _ in events]
+        # The session frame precedes everything and carries the id.
+        assert names[0] == "session"
+        session_payload = events[0][1]["session"]
+        assert uuid.UUID(session_payload["id"])
+        assert uuid.UUID(session_payload["id"]).version == 4
+        # Then a normal turn: message_start … done.
+        assert names[1] == "message_start"
+        assert names[-1] == "done"
+
+    async def test_create_session_stream_false_keeps_json(self, client):
+        response = await client.post(
+            f"{API}/sessions", json={"message": "hi", "stream": False}
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["envelope"] is not None  # JSON, not SSE
 
     async def test_foreign_session_404(self, client, chat_app):
         created = await client.post(f"{API}/sessions", json={})
@@ -337,7 +389,7 @@ class TestSessions:
 
     async def test_list_sessions_and_messages(self, client):
         created = await client.post(
-            f"{API}/sessions", json={"message": "hi"}
+            f"{API}/sessions", json={"message": "hi", "stream": False}
         )
         session_id = created.json()["session"]["id"]
 
@@ -367,7 +419,8 @@ class TestSessions:
 class TestSSEStream:
     async def test_stream_event_sequence(self, client):
         created = await client.post(
-            f"{API}/sessions", json={"message": "شقة بحد أقصى ٥ مليون"}
+            f"{API}/sessions",
+            json={"message": "شقة بحد أقصى ٥ مليون", "stream": False},
         )
         session_id = created.json()["session"]["id"]
         # The create-call already consumed 1 message unit.
@@ -466,10 +519,10 @@ class TestQuotas:
 
 
 class TestUploads:
-    async def test_upload_returns_ticket(self, client):
+    async def test_upload_returns_ticket(self, client, chat_app):
         response = await client.post(
             f"{API}/uploads",
-            content=b"\x89PNG fake image bytes",
+            content=b"\x89PNG fake image bytes" * 40,  # compressible
             headers={"content-type": "image/png"},
         )
         assert response.status_code == 200
@@ -479,6 +532,14 @@ class TestUploads:
         assert body["size_bytes"] > 0
         assert body["max_per_message"] == 3
         assert body["max_per_chat"] == 6
+        # L16: the lake copy is gzipped — smaller than the raw body and
+        # it round-trips to the exact original bytes.
+        assert body["key"].endswith(".png.gz")
+        assert 0 < body["stored_bytes"] < body["size_bytes"]
+        storage: _FakeStorage = chat_app["storage"]
+        assert await storage.get_bytes_gz(body["key"]) == (
+            b"\x89PNG fake image bytes" * 40
+        )
 
     async def test_upload_rejects_type(self, client):
         # M3: upload errors use the uniform 4xx envelope (422 here),
@@ -556,7 +617,9 @@ class TestUploads:
         ]
         assert stored[-1]["attached_files"] == [
             {
-                "key": f"chat/user1/{ticket}.png",
+                # Stored gzipped since L16: key carries the .gz suffix,
+                # the ext stays the attachment's own format.
+                "key": f"chat/user1/{ticket}.png.gz",
                 "ext": ".png",
                 "size_bytes": None,
             }
