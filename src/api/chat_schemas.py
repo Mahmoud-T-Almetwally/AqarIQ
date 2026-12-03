@@ -21,6 +21,10 @@ class CreateSessionRequest(BaseModel):
 
     # Optional first message: starts the session with a full turn.
     message: str | None = Field(default=None, max_length=4000)
+    # L11: the first turn streams like any other when true (default).
+    # ``stream=false`` returns the complete envelope as JSON (poll-style
+    # clients) — the same contract as send_message.
+    stream: bool = True
 
 
 class SendMessageRequest(BaseModel):

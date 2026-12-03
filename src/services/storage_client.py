@@ -91,6 +91,17 @@ class StorageClient:
         )
         logger.debug("storage.put", key=key, size=len(data))
 
+    async def put_bytes_gz(
+        self, key: str, data: bytes, *, content_type: str
+    ) -> bytes:
+        """Gzip then store raw bytes; returns the stored (compressed)
+        payload so callers can report the on-lake size."""
+        compressed = gzip.compress(data, compresslevel=6)
+        await self.put_bytes(
+            key, compressed, content_type="application/gzip"
+        )
+        return compressed
+
     async def put_json(self, key: str, value: Any) -> None:
         payload = json.dumps(
             value, separators=(",", ":"), ensure_ascii=False
@@ -160,6 +171,23 @@ class StorageClient:
         except (OSError, EOFError, json.JSONDecodeError, UnicodeDecodeError) as error:
             raise StorageError(
                 f"Object {key!r} is not valid gzipped JSON",
+                details={"key": key, "parse_error": str(error)},
+            ) from error
+
+    async def get_bytes_gz(self, key: str) -> bytes | None:
+        """Decompressing read for objects written by ``put_bytes_gz``.
+
+        Raises :class:`StorageError` on a corrupt payload so a bad
+        object surfaces as a typed error, not a zlib traceback.
+        """
+        compressed = await self.get_bytes(key)
+        if compressed is None:
+            return None
+        try:
+            return gzip.decompress(compressed)
+        except (OSError, EOFError) as error:
+            raise StorageError(
+                f"Object {key!r} is not valid gzip data",
                 details={"key": key, "parse_error": str(error)},
             ) from error
 

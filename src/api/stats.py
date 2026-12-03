@@ -43,7 +43,13 @@ async def market_series(
     months_limit: Annotated[int, Query(ge=1, le=60, description="Points per series.")] = 24,
 ) -> MarketStatsResponse:
     """Time series of avg EGP/m² per location × property type, oldest →
-    newest within each series."""
+    newest within each series.
+
+    Unfiltered requests return at most the 12 busiest series (by total
+    listing count, ``MAX_SERIES``) — an unbounded location × type
+    matrix exploded chart payloads (M2). Explicit ``location_ids`` /
+    ``property_types`` filters are never capped.
+    """
     rows = await repo.series(
         location_ids=location_ids,
         property_types=property_types,

@@ -182,8 +182,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         logger.info("app.storage_skipped_not_configured")
     app.state.storage = storage_client
 
-    # §3: the in-process RabbitMQ consumer (etl/consumer.py) starts
-    # here in the ETL phase, after Redis and DB are wired.
+    # Deferred with the pivot (see docs/Project-Description.md §"Data
+    # strategy"): the in-process RabbitMQ consumer (etl/consumer.py)
+    # would start here, after Redis and DB are wired — it returns with
+    # a future local re-crawl, not the static dataset.
 
     yield
 

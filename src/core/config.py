@@ -286,6 +286,19 @@ class Settings(BaseSettings):
             return [origin.strip() for origin in value.split(",") if origin.strip()]
         return value
 
+    @field_validator("chat_allowed_attachment_extensions", mode="before")
+    @classmethod
+    def _split_attachment_extensions(cls, value: Any) -> Any:
+        # Comma-separated env form (".jpg,.png") → list; without this
+        # validator the NoDecode list field rejects plain strings, so
+        # CHAT_ALLOWED_ATTACHMENT_EXTENSIONS could not be set from the
+        # environment at all (re-audit: missing-knob fix).
+        if value is None or value == "":
+            return []
+        if isinstance(value, str):
+            return [ext.strip() for ext in value.split(",") if ext.strip()]
+        return value
+
     @field_validator(
         "gemini_api_keys",
         "groq_api_keys",

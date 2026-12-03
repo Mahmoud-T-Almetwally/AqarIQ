@@ -43,6 +43,16 @@ async def resolve_location_ids(
 
     Returns ``(ids, matched)`` where ``matched`` carries the display
     names for the answer text ("in New Cairo and Palm Hills").
+
+    Ranking (L14): among the candidates, similarity decides before
+    supply count — ``limit=1`` took the autocomplete's top-by-count
+    match, so an ambiguous word ("Zayed" → Sheikh Zayed vs. a small
+    compound named …Zayed) resolved to whichever has more listings,
+    not to what the user meant. Now the top candidate wins only when
+    its similarity score is clearly dominant (≥ 0.15 ahead of the
+    runner-up); otherwise the word is genuinely ambiguous and is
+    skipped — answering from the wrong location is worse than
+    answering from one fewer location.
     """
     if not words or context.session_factory is None:
         return [], []
@@ -51,10 +61,26 @@ async def resolve_location_ids(
         ids: list[int] = []
         matched: list[dict[str, Any]] = []
         for word in words:
-            suggestions = await repo.autocomplete(word, limit=1)
-            if suggestions:
-                ids.append(int(suggestions[0]["id"]))
-                matched.append(suggestions[0])
+            suggestions = await repo.autocomplete(word, limit=3)
+            if not suggestions:
+                continue
+            best, runner_up = suggestions[0], (
+                suggestions[1] if len(suggestions) > 1 else None
+            )
+            if runner_up is not None and (
+                best["score"] - runner_up["score"] < 0.15
+            ):
+                logger.info(
+                    "stats.location_word_ambiguous",
+                    word=word,
+                    best=best["name_normalized"],
+                    best_score=best["score"],
+                    runner_up=runner_up["name_normalized"],
+                    runner_up_score=runner_up["score"],
+                )
+                continue
+            ids.append(int(best["id"]))
+            matched.append(best)
         return ids, matched
 
 

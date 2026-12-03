@@ -50,11 +50,29 @@ from src.core.exceptions import RateLimitExceededError
 from src.core.logging import get_logger
 from src.services.redis_client import RedisClient
 
+import redis.asyncio as aioredis
+
 logger = get_logger(__name__)
 
 # Fixed-window spans; counters are keyed by bucket start so a window's
 # counter never serves a different window, and TTLs only reap stale ones.
 WINDOW_SECONDS = {"hour": 3600, "day": 86400}
+
+# Atomic decrement-with-floor for :meth:`ChatRateLimiter.refund` (N6).
+# KEYS[1] = quota counter, ARGV[1] = window TTL seconds. A missing or
+# zero counter stays at 0 (a refund can never go negative), and the TTL
+# is refreshed only when a decrement actually happened — Redis executes
+# the whole script atomically, so concurrent refunds each land exactly
+# one decrement.
+_REFUND_LUA = """
+local current = tonumber(redis.call('GET', KEYS[1]) or '0')
+if current <= 0 then
+    return 0
+end
+redis.call('DECR', KEYS[1])
+redis.call('EXPIRE', KEYS[1], ARGV[1])
+return current - 1
+"""
 
 
 @dataclass(frozen=True)
@@ -209,6 +227,13 @@ class ChatRateLimiter:
         generation whose tool failed outright (L12): the user must not
         lose budget for a report they never received. Never raises past
         a Redis outage (the counter is then already failing open).
+
+        The decrement is atomic (N6): a Lua ``DECR``-with-floor on the
+        raw client, so two concurrent refunds cannot both read the same
+        count and lose a decrement — the read-then-``SET`` version had
+        exactly that race. The script re-applies the window TTL on
+        every hit so a refund can never resurrect an expired key (the
+        floor check runs first and a missing key short-circuits to 0).
         """
         specs = self._specs_for(action)
         now = self._clock()
@@ -217,13 +242,20 @@ class ChatRateLimiter:
             key = self._bucket_key(spec, user_key, bucket)
             if self._redis is not None:
                 try:
-                    raw = await self._redis.get(key)
-                    if raw is not None and int(raw) > 0:
-                        await self._redis.set(
-                            key, str(int(raw) - 1),
-                            ttl_seconds=spec.ttl_seconds,
-                        )
-                except Exception:  # noqa: BLE001 - refund is best-effort
+                    await self._redis.raw.eval(
+                        _REFUND_LUA,
+                        1,
+                        self._redis.namespaced(key),
+                        spec.ttl_seconds,
+                    )
+                except aioredis.RedisError as error:
+                    logger.warning(
+                        "chat.refund_failed",
+                        action=action,
+                        window=spec.window,
+                        user_key=user_key,
+                        error=str(error),
+                    )
                     return
             else:
                 current = self._memory._counts.get(

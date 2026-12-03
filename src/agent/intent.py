@@ -299,8 +299,7 @@ def _sanitize_model_criteria(raw: Any) -> dict[str, Any]:
         if key in (
             "budget_min_egp", "budget_max_egp", "bedrooms_min",
             "bedrooms_max", "bathrooms_min", "bathrooms_max",
-            "size_min_m2", "size_max_m2", "delivery_year_min",
-            "delivery_year_max", "down_payment_max_egp",
+            "size_min_m2", "size_max_m2", "down_payment_max_egp",
         ):
             try:
                 number = int(value)
@@ -308,6 +307,17 @@ def _sanitize_model_criteria(raw: Any) -> dict[str, Any]:
                 continue
             if number >= 0:
                 clean[key] = number
+        elif key in ("delivery_year_min", "delivery_year_max"):
+            # Aligned with the filter contract (search.py: 1990-2100) and
+            # the heuristic path (N10): an out-of-range model year is
+            # dropped, not clamped — a hallucinated 3024 must not become
+            # a silent delivery_year_max=3024 query that always matches.
+            try:
+                year = int(value)
+            except (TypeError, ValueError):
+                continue
+            if 1990 <= year <= 2100:
+                clean[key] = year
         elif key == "property_types":
             types = [
                 t for t in (value if isinstance(value, list) else [value])

@@ -181,10 +181,18 @@ def sse_frame(event: str, data: Any) -> str:
     JSON on one line (``separators`` without spaces) — SSE forbids
     newlines inside ``data:`` fields, so multi-line payloads must ride
     as a single compact line; the frontend ``JSON.parse`` es it.
+    Pydantic's jsonable encoder handles datetime/UUID payloads (the
+    session frame carries ``created_at``/``last_active_at``).
     """
     import json
 
-    payload = json.dumps(data, ensure_ascii=False, separators=(",", ":"))
+    from pydantic import TypeAdapter
+
+    payload = json.dumps(
+        TypeAdapter(type(data)).dump_python(data, mode="json"),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
     return f"event: {event}\ndata: {payload}\n\n"
 
 

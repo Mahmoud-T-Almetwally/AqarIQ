@@ -53,9 +53,9 @@ import json
 import time
 import uuid
 from datetime import datetime, timezone
-from typing import Any, AsyncIterator, Callable
+from typing import Annotated, Any, AsyncIterator, Callable
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import PlainTextResponse, StreamingResponse
 
 from src.agent.blocks import (
@@ -227,10 +227,15 @@ async def _resolve_attachments(
                 "Unknown attachment ticket.", details={"ticket": ticket}
             )
         key = matches[0]
+        # Uploads are stored gzipped (L16) — the key is
+        # ``…{ticket}{ext}.gz``; the attachment's own ext sits before
+        # the .gz suffix.
+        stem, _, last = key.rpartition(".")
+        ext_from_key = stem.rsplit(".", 1)[-1] if last == "gz" else last
         resolved.append(
             {
                 "key": key,
-                "ext": "." + key.rsplit(".", 1)[-1],
+                "ext": "." + ext_from_key,
                 "size_bytes": None,  # HEAD per file: not worth a call
             }
         )
@@ -254,8 +259,13 @@ async def _resolve_attachments(
 @router.post("/sessions")
 async def create_session(
     payload: CreateSessionRequest, deps: ChatDepsDep
-) -> dict[str, Any]:
-    """Start a conversation; with a first message, run the first turn."""
+) -> Any:
+    """Start a conversation; with a first message, run the first turn.
+
+    ``stream=true`` (default): SSE — a ``session`` frame first (the id
+    the client cannot know otherwise), then the live event protocol.
+    ``stream=false``: session + complete envelope as JSON.
+    """
     identity = deps.identity
     await deps.limiter.check_and_increment("sessions", identity.user_key)
 
@@ -274,6 +284,31 @@ async def create_session(
             repo = ChatRepository(session)
             await repo.add_message(
                 uuid.UUID(session_id), role="user", content=payload.message
+            )
+        if payload.stream:
+            # L11: the first turn streams like any other. The session
+            # frame goes first so the client learns the id before the
+            # turn's events arrive (it cannot know it otherwise).
+            message = payload.message
+
+            async def _first_turn_stream() -> AsyncIterator[str]:
+                yield sse_frame(
+                    "session", {"session": _public_session(created)}
+                )
+                async for frame in _turn_stream(
+                    deps, session_id, identity, message,
+                    survey_answers=None,
+                ):
+                    yield frame
+
+            return StreamingResponse(
+                _first_turn_stream(),
+                media_type="text/event-stream",
+                headers={
+                    "Cache-Control": "no-cache",
+                    "Connection": "keep-alive",
+                    "X-Accel-Buffering": "no",
+                },
             )
         envelope = await _run_turn(
             deps, session_id, identity, payload.message, survey_answers=None
@@ -312,7 +347,11 @@ async def get_session(session_id: uuid.UUID, deps: ChatDepsDep) -> dict[str, Any
 
 @router.get("/sessions/{session_id}/messages")
 async def list_messages(
-    session_id: uuid.UUID, deps: ChatDepsDep, limit: int = 50
+    session_id: uuid.UUID,
+    deps: ChatDepsDep,
+    # Bounded (N8): an unbounded page could walk the whole transcript in
+    # one request; 200 messages ≈ 100 turns, far past any real session.
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> dict[str, Any]:
     """History with blocks — the UI reload path (artifacts replay from
     storage, tools never re-run)."""
@@ -496,8 +535,12 @@ async def upload_attachment(
 
     ticket = uuid.uuid4().hex[:16]
     if deps.storage is not None:
-        key = f"chat/{identity.user_key}/{ticket}{ext}"
-        await deps.storage.put_bytes(key, body)
+        # Gzipped on write (L16): the config comment promises "stored
+        # compressed in lake", and the .gz suffix is the lake's own
+        # convention (put_json_gz). get_bytes decompresses on read.
+        key = f"chat/{identity.user_key}/{ticket}{ext}.gz"
+        compressed = await deps.storage.put_bytes_gz(key, body, content_type=content_type)
+        stored_size = len(compressed)
     else:
         # No lake configured (local dev): a process-local ticket keeps
         # the flow testable end-to-end; the message-time validator
@@ -506,12 +549,14 @@ async def upload_attachment(
             _LOCAL_UPLOADS.pop(next(iter(_LOCAL_UPLOADS)))
         _LOCAL_UPLOADS[ticket] = {"ext": ext, "size": len(body)}
         key = f"local://{ticket}{ext}"
+        stored_size = len(body)
 
     return {
         "ticket": ticket,
         "key": key,
         "ext": ext,
         "size_bytes": len(body),
+        "stored_bytes": stored_size,
         "max_per_message": settings.chat_max_attachments_per_message,
         "max_per_chat": settings.chat_max_attachments_per_chat,
     }
@@ -673,6 +718,10 @@ async def _execute_turn(
         await repo.save_state_snapshot(
             uuid.UUID(session_id), state.to_snapshot()
         )
+        # Bump the session's last_active_at (N9): "recently active" is a
+        # turn-granular fact, not a creation-granular one — the sessions
+        # list and any future reaper order by it. Best effort by design.
+        await repo.touch_session(uuid.UUID(session_id))
 
     envelope = ChatEnvelope(
         session_id=session_id,
