@@ -7,7 +7,7 @@ repo's ``.env``) — the exact precedence ``alembic/env.py`` uses, so the
 script always checks the same database the app and migrations use.
 
 The run is read-only against the seeded data: every check's expected
-value is *computed from the database itself* over a psycopg2 connection
+value is *computed from the database itself* over an asyncpg connection
 (mirroring each endpoint's SQL semantics), then compared to the HTTP
 response from the real FastAPI app (real engine, fakeredis cache). A
 mismatch is a genuine API bug — there is no hardcoded fixture arithmetic
@@ -15,7 +15,7 @@ to go stale.
 
 Steps:
 
-1. Resolve the target URL; connect over psycopg2 and verify the server
+1. Resolve the target URL; connect over asyncpg and verify the server
    (PostgreSQL 18 expected by default), the four extensions, and the
    migration state (alembic_version at head).
 2. Probe the data: at least one active property, one located property,
@@ -62,6 +62,7 @@ import os
 import sys
 from decimal import Decimal
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlparse, urlsplit, urlunsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -121,66 +122,101 @@ def to_asyncpg_url(url: str) -> str:
     return "postgresql+asyncpg://" + url[len("postgresql://") :]
 
 
-# ---------------------------------------------------------------------------
-# 2. psycopg2 verification connection
-# ---------------------------------------------------------------------------
+def split_asyncpg_ssl(url: str) -> tuple[str, dict[str, object]]:
+    """Extract ``sslmode`` / ``ssl`` from URL query params into ``connect_args``.
 
-
-def make_admin_conn(database_url: str):
-    """psycopg2 connection to the target database.
-
-    The URL may be driver-qualified (``postgresql+asyncpg://``) or plain;
-    either way psycopg2 gets the bare ``postgresql://`` form. SSL rides
-    the URL's ``sslmode`` query parameter (Neon requires it).
+    SQLAlchemy's asyncpg dialect forwards unknown URL query parameters (such
+    as ``sslmode=require``) as keyword arguments to ``asyncpg.connect()``,
+    which rejects ``sslmode``. Moving it into ``connect_args={"ssl": "require"}``
+    only when present supports both Neon (SSL required) and local/CI Postgres
+    (plain TCP).
     """
-    import psycopg2
+    parts = urlsplit(url)
+    qs = parse_qs(parts.query, keep_blank_values=True)
+
+    sslmode_vals = qs.pop("sslmode", None)
+    ssl_vals = qs.pop("ssl", None)
+
+    connect_args: dict[str, object] = {}
+    raw_ssl = (
+        sslmode_vals[0]
+        if sslmode_vals
+        else (ssl_vals[0] if ssl_vals else None)
+    )
+    if raw_ssl is not None:
+        val = raw_ssl.strip().lower()
+        if val in ("require", "true", "1"):
+            connect_args["ssl"] = "require"
+        elif val in ("verify-ca", "verify-full", "prefer", "allow"):
+            connect_args["ssl"] = val
+        elif val in ("disable", "false", "0"):
+            connect_args["ssl"] = False
+
+    new_query = urlencode(qs, doseq=True)
+    clean_url = urlunsplit(
+        (parts.scheme, parts.netloc, parts.path, new_query, parts.fragment)
+    )
+    return clean_url, connect_args
+
+
+# ---------------------------------------------------------------------------
+# 2. asyncpg verification connection
+# ---------------------------------------------------------------------------
+
+
+async def make_admin_conn(database_url: str):
+    """asyncpg connection to the target database.
+
+    Strips any SQLAlchemy driver prefix and maps ``sslmode`` / ``ssl`` query
+    parameters into ``connect_args`` (``ssl="require"`` when requested).
+    """
+    import asyncpg
 
     url = database_url
     for prefix in ("postgresql+asyncpg://", "postgresql+psycopg2://"):
         if url.startswith(prefix):
             url = "postgresql://" + url[len(prefix) :]
-    return psycopg2.connect(url)
+            break
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+
+    clean_url, connect_args = split_asyncpg_ssl(url)
+    return await asyncpg.connect(clean_url, **connect_args)
 
 
-def verify_server(conn, *, expect_major: int) -> dict[str, object]:
+async def verify_server(conn, *, expect_major: int) -> dict[str, object]:
     """Server version, extensions, migration state — printed and checked."""
     info: dict[str, object] = {}
-    with conn.cursor() as cur:
-        cur.execute("SELECT version()")
-        version = cur.fetchone()[0]
-        info["version"] = version
-        major = int(version.split()[1].split(".")[0])
-        check(
-            f"server: PostgreSQL major == {expect_major}",
-            major == expect_major,
-            f"connected to PostgreSQL {major} ({version.split()[0]} …)",
-        )
+    version = await conn.fetchval("SELECT version()")
+    info["version"] = version
+    major = int(version.split()[1].split(".")[0])
+    check(
+        f"server: PostgreSQL major == {expect_major}",
+        major == expect_major,
+        f"connected to PostgreSQL {major} ({version.split()[0]} …)",
+    )
 
-        cur.execute(
-            "SELECT extname, extversion FROM pg_extension "
-            "WHERE extname = ANY(%s) ORDER BY extname",
-            (list(EXPECTED_EXTENSIONS),),
-        )
-        found = {name: ver for name, ver in cur.fetchall()}
-        for name in EXPECTED_EXTENSIONS:
-            check(
-                f"extension {name} present",
-                name in found,
-                "not installed on this database"
-                + ("" if expect_major != major else ""),
-            )
-        info["extensions"] = found
-
-        cur.execute(
-            "SELECT version_num FROM alembic_version"
-        )
-        row = cur.fetchone()
-        head = _alembic_head()
+    rows = await conn.fetch(
+        "SELECT extname, extversion FROM pg_extension "
+        "WHERE extname::text = ANY($1::text[]) ORDER BY extname",
+        list(EXPECTED_EXTENSIONS),
+    )
+    found = {row["extname"]: row["extversion"] for row in rows}
+    for name in EXPECTED_EXTENSIONS:
         check(
-            f"migrations at head ({head})",
-            row is not None and row[0] == head,
-            f"alembic_version={'None' if row is None else row[0]}",
+            f"extension {name} present",
+            name in found,
+            "not installed on this database",
         )
+    info["extensions"] = found
+
+    row = await conn.fetchrow("SELECT version_num FROM alembic_version")
+    head = _alembic_head()
+    check(
+        f"migrations at head ({head})",
+        row is not None and row["version_num"] == head,
+        f"alembic_version={'None' if row is None else row['version_num']}",
+    )
     return info
 
 
@@ -209,29 +245,22 @@ class DataProbe:
     def __init__(self, conn) -> None:
         self.conn = conn
 
-    def scalar(self, sql: str, params: tuple = ()) -> object:
-        with self.conn.cursor() as cur:
-            cur.execute(sql, params)
-            row = cur.fetchone()
-            return row[0] if row else None
+    async def scalar(self, sql: str, params: tuple = ()) -> object:
+        return await self.conn.fetchval(sql, *params)
 
-    def one(self, sql: str, params: tuple = ()) -> tuple | None:
-        with self.conn.cursor() as cur:
-            cur.execute(sql, params)
-            return cur.fetchone()
+    async def one(self, sql: str, params: tuple = ()):
+        return await self.conn.fetchrow(sql, *params)
 
-    def all(self, sql: str, params: tuple = ()) -> list[tuple]:
-        with self.conn.cursor() as cur:
-            cur.execute(sql, params)
-            return cur.fetchall()
+    async def all(self, sql: str, params: tuple = ()) -> list:
+        return await self.conn.fetch(sql, *params)
 
     # -- the anchors every check group derives from ----------------------
 
-    def active_property(self) -> tuple | None:
+    async def active_property(self):
         """(id, type, loc_id) of a property with the richest coverage:
         active, located, with listings + financials — the detail check's
         subject."""
-        return self.one(
+        return await self.one(
             """
             SELECT p.id, p.property_type, p.location_id
             FROM properties p
@@ -247,23 +276,23 @@ class DataProbe:
             """
         )
 
-    def located_point(self) -> tuple | None:
+    async def located_point(self) -> tuple[float, float] | None:
         """(lat, lng) of a located property, for the radius checks."""
-        row = self.one(
+        row = await self.one(
             "SELECT ST_Y(geom::geometry), ST_X(geom::geometry) "
             "FROM properties WHERE geom IS NOT NULL AND is_active "
             "ORDER BY id LIMIT 1"
         )
         return (float(row[0]), float(row[1])) if row else None
 
-    def compound_with_boundary(self) -> tuple | None:
-        return self.one(
+    async def compound_with_boundary(self):
+        return await self.one(
             "SELECT id FROM locations WHERE boundary IS NOT NULL "
             "ORDER BY id LIMIT 1"
         )
 
-    def market_stat_row(self) -> tuple | None:
-        return self.one(
+    async def market_stat_row(self):
+        return await self.one(
             "SELECT location_id, property_type FROM market_stats "
             "ORDER BY stat_month DESC, location_id LIMIT 1"
         )
@@ -274,11 +303,13 @@ class DataProbe:
 # ---------------------------------------------------------------------------
 
 
-def expected_count(probe: DataProbe, where: str, params: tuple = ()) -> int:
+async def expected_count(
+    probe: DataProbe, where: str, params: tuple = ()
+) -> int:
     """Count of active properties matching a raw SQL predicate — the exact
     semantics each API filter must reproduce."""
     return int(
-        probe.scalar(
+        await probe.scalar(
             f"SELECT count(*) FROM properties p WHERE p.is_active AND ({where})",
             params,
         )
@@ -286,59 +317,61 @@ def expected_count(probe: DataProbe, where: str, params: tuple = ()) -> int:
     )
 
 
-def expected_fts_count(probe: DataProbe, query: str) -> int:
+async def expected_fts_count(probe: DataProbe, query: str) -> int:
     """FTS through the same generated column + 'simple' config the builder
     uses, with the same Arabic normalization the API applies to ``q``."""
     from src.etl.arabic import normalize_text
 
     normalized = normalize_text(query) or ""
     return int(
-        probe.scalar(
+        await probe.scalar(
             "SELECT count(*) FROM properties p "
-            "WHERE p.is_active AND p.tsv @@ plainto_tsquery('simple', %s)",
+            "WHERE p.is_active AND p.tsv @@ plainto_tsquery('simple', $1)",
             (normalized,),
         )
         or 0
     )
 
 
-def expected_radius_count(
+async def expected_radius_count(
     probe: DataProbe, lat: float, lng: float, radius_m: int
 ) -> int:
     return int(
-        probe.scalar(
+        await probe.scalar(
             "SELECT count(*) FROM properties p WHERE p.is_active "
             "AND ST_DWithin(p.geom, "
-            "ST_SetSRID(ST_MakePoint(%s, %s), 4326)::geography, %s)",
-            (lng, lat, radius_m),
+            "ST_SetSRID(ST_MakePoint($1, $2), 4326)::geography, $3)",
+            (lng, lat, float(radius_m)),
         )
         or 0
     )
 
 
-def expected_amenities_count(probe: DataProbe, amenities: list[str]) -> int:
+async def expected_amenities_count(
+    probe: DataProbe, amenities: list[str]
+) -> int:
     """JSONB containment — the same ``features @> '{"amenities": […]}'``
     the builder emits (AND semantics over the amenity list)."""
     return int(
-        probe.scalar(
+        await probe.scalar(
             "SELECT count(*) FROM properties p WHERE p.is_active "
-            "AND p.features @> %s::jsonb",
+            "AND p.features @> $1::jsonb",
             (json.dumps({"amenities": sorted(amenities)}),),
         )
         or 0
     )
 
 
-def expected_financial_count(
+async def expected_financial_count(
     probe: DataProbe, scheme: str, min_years: int | None = None
 ) -> int:
-    where = "f.payment_scheme = %s"
+    where = "f.payment_scheme = $1"
     params: list[object] = [scheme]
     if min_years is not None:
-        where += " AND f.installment_years >= %s"
+        where += " AND f.installment_years >= $2"
         params.append(min_years)
     return int(
-        probe.scalar(
+        await probe.scalar(
             f"""
             SELECT count(DISTINCT p.id) FROM properties p
             WHERE p.is_active AND EXISTS (
@@ -353,14 +386,14 @@ def expected_financial_count(
     )
 
 
-def expected_platform_count(probe: DataProbe, platform: str) -> int:
+async def expected_platform_count(probe: DataProbe, platform: str) -> int:
     return int(
-        probe.scalar(
+        await probe.scalar(
             """
             SELECT count(DISTINCT p.id) FROM properties p
             WHERE p.is_active AND EXISTS (
                 SELECT 1 FROM scraped_listings sl
-                WHERE sl.property_id = p.id AND sl.platform = %s
+                WHERE sl.property_id = p.id AND sl.platform = $1
             )
             """,
             (platform,),
@@ -369,61 +402,59 @@ def expected_platform_count(probe: DataProbe, platform: str) -> int:
     )
 
 
-def expected_location_count(
-    probe: DataProbe, city_key: str
-) -> int:
+async def expected_location_count(probe: DataProbe, city_key: str) -> int:
     """City filter — the canonical-key-or-display semantics of
     ``_location_any``: ``name_normalized = key`` OR
     ``replace(lower(city), ' ', '_') = key``."""
     return int(
-        probe.scalar(
+        await probe.scalar(
             """
             SELECT count(*) FROM properties p
             JOIN locations l ON l.id = p.location_id
             WHERE p.is_active
-              AND (l.name_normalized = %s
-                   OR replace(lower(l.city), ' ', '_') = %s)
+              AND (l.name_normalized = $1
+                   OR replace(lower(l.city), ' ', '_') = $1)
             """,
-            (city_key, city_key),
+            (city_key,),
         )
         or 0
     )
 
 
-def expected_type_in_location(
+async def expected_type_in_location(
     probe: DataProbe, city_key: str, property_type: str
 ) -> int:
     return int(
-        probe.scalar(
+        await probe.scalar(
             """
             SELECT count(*) FROM properties p
             JOIN locations l ON l.id = p.location_id
-            WHERE p.is_active AND p.property_type = %s
-              AND (l.name_normalized = %s
-                   OR replace(lower(l.city), ' ', '_') = %s)
+            WHERE p.is_active AND p.property_type = $1
+              AND (l.name_normalized = $2
+                   OR replace(lower(l.city), ' ', '_') = $2)
             """,
-            (property_type, city_key, city_key),
+            (property_type, city_key),
         )
         or 0
     )
 
 
-def expected_compound_count(probe: DataProbe, compound: str) -> int:
+async def expected_compound_count(probe: DataProbe, compound: str) -> int:
     return int(
-        probe.scalar(
+        await probe.scalar(
             """
             SELECT count(*) FROM properties p
             JOIN locations l ON l.id = p.location_id
             WHERE p.is_active
-              AND (l.name_normalized = %s OR lower(l.compound) = %s)
+              AND (l.name_normalized = $1 OR lower(l.compound) = $1)
             """,
-            (compound.lower(), compound.lower()),
+            (compound.lower(),),
         )
         or 0
     )
 
 
-def expected_price_band_count(probe: DataProbe, band_id: str) -> int:
+async def expected_price_band_count(probe: DataProbe, band_id: str) -> int:
     from src.db.search import PRICE_BANDS
 
     band = next((b for b in PRICE_BANDS if b[2] == band_id), None)
@@ -431,11 +462,11 @@ def expected_price_band_count(probe: DataProbe, band_id: str) -> int:
         return 0
     low, high, _ = band
     if high is None:
-        where, params = "p.price_egp >= %s", (low,)
+        where, params = "p.price_egp >= $1", (low,)
     else:
-        where, params = "p.price_egp >= %s AND p.price_egp < %s", (low, high)
+        where, params = "p.price_egp >= $1 AND p.price_egp < $2", (low, high)
     return int(
-        probe.scalar(
+        await probe.scalar(
             f"SELECT count(*) FROM properties p WHERE p.is_active AND {where}",
             params,
         )
@@ -443,8 +474,8 @@ def expected_price_band_count(probe: DataProbe, band_id: str) -> int:
     )
 
 
-def expected_price_stats(probe: DataProbe) -> dict[str, object]:
-    row = probe.one(
+async def expected_price_stats(probe: DataProbe) -> dict[str, object]:
+    row = await probe.one(
         """
         SELECT count(*),
                min(price_egp), max(price_egp), avg(price_egp),
@@ -452,6 +483,7 @@ def expected_price_stats(probe: DataProbe) -> dict[str, object]:
         FROM properties WHERE is_active
         """
     )
+    assert row is not None
     return {
         "count": int(row[0]),
         "min_price": _dec(row[1]),
@@ -464,12 +496,24 @@ def expected_price_stats(probe: DataProbe) -> dict[str, object]:
 def _dec(value) -> str | None:
     if value is None:
         return None
-    return format(value.normalize(), "f") if hasattr(value, "normalize") else str(value)
+    return (
+        format(value.normalize(), "f")
+        if hasattr(value, "normalize")
+        else str(value)
+    )
 
 
 # ---------------------------------------------------------------------------
 # 5. The API exercise
 # ---------------------------------------------------------------------------
+
+
+async def verify_schema(database_url: str, *, expect_major: int) -> None:
+    conn = await make_admin_conn(database_url)
+    try:
+        await verify_server(conn, expect_major=expect_major)
+    finally:
+        await conn.close()
 
 
 async def exercise_api(asyncpg_url: str, internal_secret: str) -> None:
@@ -492,123 +536,161 @@ async def exercise_api(asyncpg_url: str, internal_secret: str) -> None:
         settings, client=FakeAsyncRedis(decode_responses=True)
     )
 
-    admin_conn = make_admin_conn(asyncpg_url)
+    admin_conn = await make_admin_conn(asyncpg_url)
     probe = DataProbe(admin_conn)
 
-    transport = ASGITransport(app=app)
-    async with lifespan(app):  # wires the real engine + session factory
-        async with AsyncClient(transport=transport, base_url="http://verify") as http:
-            await _run_checks(http, probe)
-    admin_conn.close()
+    try:
+        transport = ASGITransport(app=app)
+        async with lifespan(app):  # wires the real engine + session factory
+            async with AsyncClient(
+                transport=transport, base_url="http://verify"
+            ) as http:
+                await _run_checks(http, probe)
+    finally:
+        await admin_conn.close()
 
 
 async def _run_checks(http, probe: DataProbe) -> None:
     API = "/api/v1"
 
     # -- anchors ----------------------------------------------------------
-    anchor = probe.active_property()
-    point = probe.located_point()
-    boundary_loc = probe.compound_with_boundary()
-    stat_row = probe.market_stat_row()
-    total = expected_count(probe, "TRUE")
+    anchor = await probe.active_property()
+    point = await probe.located_point()
+    boundary_loc = await probe.compound_with_boundary()
+    stat_row = await probe.market_stat_row()
+    total = await expected_count(probe, "TRUE")
 
-    print(f"\n  data: {total} active properties "
-          f"(anchor property: {anchor[0] if anchor else None}, "
-          f"located point: {point}, boundary location: "
-          f"{boundary_loc[0] if boundary_loc else None})")
+    print(
+        f"\n  data: {total} active properties "
+        f"(anchor property: {anchor[0] if anchor else None}, "
+        f"located point: {point}, boundary location: "
+        f"{boundary_loc[0] if boundary_loc else None})"
+    )
 
     print("\n── properties: listing endpoint ──")
     r = await http.get(f"{API}/properties")
     check("list: 200", r.status_code == 200, r.text[:200])
     body = r.json()
-    check("list: total matches SQL count",
-          body["pagination"]["total"] == total,
-          f"api={body['pagination']['total']} sql={total}")
-    check("list: money as exact string",
-          all(isinstance(i.get("price_egp"), (str, type(None)))
-              for i in body["items"]))
-    check("list: pagination fields",
-          {"total", "limit", "offset"} <= set(body["pagination"]))
+    check(
+        "list: total matches SQL count",
+        body["pagination"]["total"] == total,
+        f"api={body['pagination']['total']} sql={total}",
+    )
+    check(
+        "list: money as exact string",
+        all(
+            isinstance(i.get("price_egp"), (str, type(None)))
+            for i in body["items"]
+        ),
+    )
+    check(
+        "list: pagination fields",
+        {"total", "limit", "offset"} <= set(body["pagination"]),
+    )
 
     if anchor:
         type_here = anchor[1]
-        expected = expected_count(probe, "p.property_type = %s", (type_here,))
-        r = await http.get(f"{API}/properties",
-                           params=[("property_type", type_here)])
-        check(f"list: filter type={type_here}",
-              r.json()["pagination"]["total"] == expected,
-              f"api={r.json()['pagination']['total']} sql={expected}")
+        expected = await expected_count(
+            probe, "p.property_type = $1", (type_here,)
+        )
+        r = await http.get(
+            f"{API}/properties", params=[("property_type", type_here)]
+        )
+        check(
+            f"list: filter type={type_here}",
+            r.json()["pagination"]["total"] == expected,
+            f"api={r.json()['pagination']['total']} sql={expected}",
+        )
 
         # resale
-        expected = expected_count(probe, "p.resale IS TRUE")
+        expected = await expected_count(probe, "p.resale IS TRUE")
         r = await http.get(f"{API}/properties", params=[("resale", "true")])
-        check("list: resale filter",
-              r.json()["pagination"]["total"] == expected,
-              f"api={r.json()['pagination']['total']} sql={expected}")
+        check(
+            "list: resale filter",
+            r.json()["pagination"]["total"] == expected,
+            f"api={r.json()['pagination']['total']} sql={expected}",
+        )
 
         # delivery year
-        expected = expected_count(
+        expected = await expected_count(
             probe, "p.delivery_year IS NOT NULL AND p.delivery_year >= 2027"
         )
-        r = await http.get(f"{API}/properties",
-                           params=[("delivery_year_min", "2027")])
-        check("list: delivery_year_min",
-              r.json()["pagination"]["total"] == expected,
-              f"api={r.json()['pagination']['total']} sql={expected}")
+        r = await http.get(
+            f"{API}/properties", params=[("delivery_year_min", "2027")]
+        )
+        check(
+            "list: delivery_year_min",
+            r.json()["pagination"]["total"] == expected,
+            f"api={r.json()['pagination']['total']} sql={expected}",
+        )
 
         # price range from the data itself (between min and max price)
-        lo, hi = probe.one(
+        price_row = await probe.one(
             "SELECT min(price_egp), max(price_egp) FROM properties "
             "WHERE is_active AND price_egp IS NOT NULL"
-        ) or (None, None)
+        )
+        lo, hi = (price_row[0], price_row[1]) if price_row else (None, None)
         if lo is not None and hi is not None and hi > lo:
             mid = (lo + hi) / 2
-            expected = expected_count(
-                probe, "p.price_egp >= %s AND p.price_egp <= %s", (lo, mid)
+            expected = await expected_count(
+                probe, "p.price_egp >= $1 AND p.price_egp <= $2", (lo, mid)
             )
-            r = await http.get(f"{API}/properties", params=[
-                ("price_min", str(int(lo))), ("price_max", str(int(mid)))])
-            check("list: price range (data-derived)",
-                  r.json()["pagination"]["total"] == expected,
-                  f"api={r.json()['pagination']['total']} sql={expected}")
+            r = await http.get(
+                f"{API}/properties",
+                params=[
+                    ("price_min", str(int(lo))),
+                    ("price_max", str(int(mid))),
+                ],
+            )
+            check(
+                "list: price range (data-derived)",
+                r.json()["pagination"]["total"] == expected,
+                f"api={r.json()['pagination']['total']} sql={expected}",
+            )
     else:
         skip("list: filter checks", "no active property with listings")
 
     # amenities (AND semantics)
-    amenity = probe.scalar(
+    amenity = await probe.scalar(
         "SELECT jsonb_array_elements_text(features->'amenities') "
         "FROM properties WHERE is_active AND features ? 'amenities' LIMIT 1"
     )
     if amenity:
-        expected = expected_amenities_count(probe, [amenity])
-        r = await http.get(f"{API}/properties",
-                           params=[("amenities", amenity)])
-        check(f"list: amenities contains '{amenity}' (jsonb @>)",
-              r.json()["pagination"]["total"] == expected,
-              f"api={r.json()['pagination']['total']} sql={expected}")
+        expected = await expected_amenities_count(probe, [amenity])
+        r = await http.get(f"{API}/properties", params=[("amenities", amenity)])
+        check(
+            f"list: amenities contains '{amenity}' (jsonb @>)",
+            r.json()["pagination"]["total"] == expected,
+            f"api={r.json()['pagination']['total']} sql={expected}",
+        )
     else:
         skip("list: amenities filter", "no property with amenities")
 
     # full-text search (Arabic normalization + plainto_tsquery)
-    fts_word = probe.scalar(
+    fts_word = await probe.scalar(
         "SELECT word FROM ts_stat("
         "'SELECT tsv FROM properties WHERE is_active') "
         "ORDER BY nentry DESC, word LIMIT 1"
     )
     if fts_word:
-        expected = expected_fts_count(probe, fts_word)
+        expected = await expected_fts_count(probe, fts_word)
         r = await http.get(f"{API}/properties", params=[("q", fts_word)])
-        check(f"list: FTS q='{fts_word}' matches SQL tsv count",
-              r.json()["pagination"]["total"] == expected,
-              f"api={r.json()['pagination']['total']} sql={expected}")
+        check(
+            f"list: FTS q='{fts_word}' matches SQL tsv count",
+            r.json()["pagination"]["total"] == expected,
+            f"api={r.json()['pagination']['total']} sql={expected}",
+        )
 
-        expected = expected_fts_count(probe, "شقة ١٠ مليون")
-        r = await http.get(f"{API}/properties",
-                           params=[("q", "شقة ١٠ مليون")])
-        check("list: Arabic FTS executes (normalized)",
-              r.status_code == 200
-              and r.json()["pagination"]["total"] == expected,
-              f"api={r.json().get('pagination', {}).get('total')} sql={expected}")
+        expected = await expected_fts_count(probe, "شقة ١٠ مليون")
+        r = await http.get(
+            f"{API}/properties", params=[("q", "شقة ١٠ مليون")]
+        )
+        check(
+            "list: Arabic FTS executes (normalized)",
+            r.status_code == 200
+            and r.json()["pagination"]["total"] == expected,
+            f"api={r.json().get('pagination', {}).get('total')} sql={expected}",
+        )
     else:
         skip("list: FTS checks", "no tsvector content")
 
@@ -616,282 +698,401 @@ async def _run_checks(http, probe: DataProbe) -> None:
     if point:
         lat, lng = point
         for radius in (2_000, 50_000):
-            expected = expected_radius_count(probe, lat, lng, radius)
-            r = await http.get(f"{API}/properties", params=[
-                ("lat", str(lat)), ("lng", str(lng)),
-                ("radius_m", str(radius))])
-            check(f"list: ST_DWithin radius {radius}m",
-                  r.json()["pagination"]["total"] == expected,
-                  f"api={r.json()['pagination']['total']} sql={expected}")
+            expected = await expected_radius_count(probe, lat, lng, radius)
+            r = await http.get(
+                f"{API}/properties",
+                params=[
+                    ("lat", str(lat)),
+                    ("lng", str(lng)),
+                    ("radius_m", str(radius)),
+                ],
+            )
+            check(
+                f"list: ST_DWithin radius {radius}m",
+                r.json()["pagination"]["total"] == expected,
+                f"api={r.json()['pagination']['total']} sql={expected}",
+            )
 
-        r = await http.get(f"{API}/properties", params=[
-            ("lat", str(lat)), ("lng", str(lng)),
-            ("radius_m", "50000"), ("sort", "distance")])
-        check("list: distance sort executes",
-              r.status_code == 200 and len(r.json()["items"]) > 0,
-              r.text[:200])
+        r = await http.get(
+            f"{API}/properties",
+            params=[
+                ("lat", str(lat)),
+                ("lng", str(lng)),
+                ("radius_m", "50000"),
+                ("sort", "distance"),
+            ],
+        )
+        check(
+            "list: distance sort executes",
+            r.status_code == 200 and len(r.json()["items"]) > 0,
+            r.text[:200],
+        )
     else:
         skip("list: geo checks", "no located property")
 
     # city / compound filters (canonical key or display)
-    city_key = probe.scalar(
+    city_key = await probe.scalar(
         "SELECT replace(lower(city), ' ', '_') FROM locations "
         "WHERE city IS NOT NULL AND compound IS NULL ORDER BY id LIMIT 1"
-    ) or probe.scalar(
+    ) or await probe.scalar(
         "SELECT name_normalized FROM locations "
         "WHERE compound IS NULL ORDER BY id LIMIT 1"
     )
     if city_key:
-        expected = expected_location_count(probe, city_key)
-        r = await http.get(f"{API}/properties",
-                           params=[("cities", city_key)])
-        check(f"list: city filter '{city_key}'",
-              r.json()["pagination"]["total"] == expected,
-              f"api={r.json()['pagination']['total']} sql={expected}")
+        expected = await expected_location_count(probe, city_key)
+        r = await http.get(f"{API}/properties", params=[("cities", city_key)])
+        check(
+            f"list: city filter '{city_key}'",
+            r.json()["pagination"]["total"] == expected,
+            f"api={r.json()['pagination']['total']} sql={expected}",
+        )
 
         if anchor:
-            expected = expected_type_in_location(probe, city_key, anchor[1])
-            r = await http.get(f"{API}/properties", params=[
-                ("cities", city_key), ("property_type", anchor[1])])
-            check("list: city + type filter",
-                  r.json()["pagination"]["total"] == expected,
-                  f"api={r.json()['pagination']['total']} sql={expected}")
+            expected = await expected_type_in_location(
+                probe, city_key, anchor[1]
+            )
+            r = await http.get(
+                f"{API}/properties",
+                params=[("cities", city_key), ("property_type", anchor[1])],
+            )
+            check(
+                "list: city + type filter",
+                r.json()["pagination"]["total"] == expected,
+                f"api={r.json()['pagination']['total']} sql={expected}",
+            )
     else:
         skip("list: city filter", "no city rows")
 
-    compound = probe.scalar(
+    compound = await probe.scalar(
         "SELECT compound FROM locations WHERE compound IS NOT NULL ORDER BY id LIMIT 1"
     )
     if compound:
-        expected = expected_compound_count(probe, compound)
-        r = await http.get(f"{API}/properties",
-                           params=[("compounds", compound)])
-        check(f"list: compound filter '{compound}'",
-              r.json()["pagination"]["total"] == expected,
-              f"api={r.json()['pagination']['total']} sql={expected}")
+        expected = await expected_compound_count(probe, compound)
+        r = await http.get(
+            f"{API}/properties", params=[("compounds", compound)]
+        )
+        check(
+            f"list: compound filter '{compound}'",
+            r.json()["pagination"]["total"] == expected,
+            f"api={r.json()['pagination']['total']} sql={expected}",
+        )
     else:
         skip("list: compound filter", "no compound rows")
 
     # financial EXISTS
-    scheme = probe.scalar(
+    scheme = await probe.scalar(
         "SELECT DISTINCT payment_scheme FROM financials "
         "WHERE payment_scheme IS NOT NULL ORDER BY 1 LIMIT 1"
     )
     if scheme:
-        expected = expected_financial_count(probe, scheme)
-        r = await http.get(f"{API}/properties",
-                           params=[("payment_scheme", scheme)])
-        check(f"list: financial EXISTS scheme={scheme}",
-              r.json()["pagination"]["total"] == expected,
-              f"api={r.json()['pagination']['total']} sql={expected}")
+        expected = await expected_financial_count(probe, scheme)
+        r = await http.get(
+            f"{API}/properties", params=[("payment_scheme", scheme)]
+        )
+        check(
+            f"list: financial EXISTS scheme={scheme}",
+            r.json()["pagination"]["total"] == expected,
+            f"api={r.json()['pagination']['total']} sql={expected}",
+        )
 
-        with_years = probe.scalar(
+        with_years = await probe.scalar(
             "SELECT min(installment_years) FROM financials "
             "WHERE installment_years IS NOT NULL"
         )
         if with_years is not None:
-            expected = expected_financial_count(probe, scheme, int(with_years))
-            r = await http.get(f"{API}/properties", params=[
-                ("payment_scheme", scheme),
-                ("installment_years_min", str(int(with_years)))])
-            check("list: financial EXISTS + installment years",
-                  r.json()["pagination"]["total"] == expected,
-                  f"api={r.json()['pagination']['total']} sql={expected}")
+            expected = await expected_financial_count(
+                probe, scheme, int(with_years)
+            )
+            r = await http.get(
+                f"{API}/properties",
+                params=[
+                    ("payment_scheme", scheme),
+                    ("installment_years_min", str(int(with_years))),
+                ],
+            )
+            check(
+                "list: financial EXISTS + installment years",
+                r.json()["pagination"]["total"] == expected,
+                f"api={r.json()['pagination']['total']} sql={expected}",
+            )
     else:
         skip("list: financial checks", "no payment_scheme data")
 
     # platform EXISTS
-    platform = probe.scalar(
+    platform = await probe.scalar(
         "SELECT DISTINCT platform FROM scraped_listings ORDER BY 1 LIMIT 1"
     )
     if platform:
-        expected = expected_platform_count(probe, platform)
-        r = await http.get(f"{API}/properties",
-                           params=[("platform", platform)])
-        check(f"list: platform EXISTS platform={platform}",
-              r.json()["pagination"]["total"] == expected,
-              f"api={r.json()['pagination']['total']} sql={expected}")
+        expected = await expected_platform_count(probe, platform)
+        r = await http.get(f"{API}/properties", params=[("platform", platform)])
+        check(
+            f"list: platform EXISTS platform={platform}",
+            r.json()["pagination"]["total"] == expected,
+            f"api={r.json()['pagination']['total']} sql={expected}",
+        )
     else:
         skip("list: platform checks", "no listings")
 
     # developer prefix
-    developer = probe.scalar(
+    developer = await probe.scalar(
         "SELECT developer_name FROM properties "
         "WHERE is_active AND developer_name IS NOT NULL "
         "ORDER BY id LIMIT 1"
     )
     if developer:
         prefix = developer.split()[0][:4]
-        r = await http.get(f"{API}/properties",
-                           params=[("developer_prefix", prefix)])
-        check("list: developer prefix executes",
-              r.status_code == 200
-              and r.json()["pagination"]["total"] >= 1,
-              r.text[:200])
+        r = await http.get(
+            f"{API}/properties", params=[("developer_prefix", prefix)]
+        )
+        check(
+            "list: developer prefix executes",
+            r.status_code == 200 and r.json()["pagination"]["total"] >= 1,
+            r.text[:200],
+        )
     else:
         skip("list: developer prefix", "no developer data")
 
     # sort orders execute
-    for sort in ("price_asc", "price_desc", "size_asc", "newest",
-                 "delivery_desc", "price_per_m2_asc"):
+    for sort in (
+        "price_asc",
+        "price_desc",
+        "size_asc",
+        "newest",
+        "delivery_desc",
+        "price_per_m2_asc",
+    ):
         r = await http.get(f"{API}/properties", params=[("sort", sort)])
-        check(f"list: sort={sort} executes", r.status_code == 200, r.text[:150])
-    r = await http.get(f"{API}/properties",
-                       params=[("sort", "relevance"), ("q", fts_word or "villa")])
+        check(
+            f"list: sort={sort} executes", r.status_code == 200, r.text[:150]
+        )
+    r = await http.get(
+        f"{API}/properties",
+        params=[("sort", "relevance"), ("q", fts_word or "villa")],
+    )
     check("list: sort=relevance executes (ts_rank)", r.status_code == 200)
 
     print("\n── properties: map / facets / stats ──")
-    located_total = expected_count(probe, "p.geom IS NOT NULL")
+    located_total = await expected_count(probe, "p.geom IS NOT NULL")
     r = await http.get(f"{API}/properties/map", params=[("limit", "100")])
     body = r.json()
     check("map: FeatureCollection", body["type"] == "FeatureCollection")
-    check("map: total == located matches",
-          body["total"] == located_total,
-          f"api={body['total']} sql={located_total}")
-    check("map: GeoJSON points",
-          all(f["geometry"]["type"] == "Point" for f in body["features"]))
-    check("map: no heavy fields",
-          all("description" not in f["properties"] for f in body["features"]))
+    check(
+        "map: total == located matches",
+        body["total"] == located_total,
+        f"api={body['total']} sql={located_total}",
+    )
+    check(
+        "map: GeoJSON points",
+        all(f["geometry"]["type"] == "Point" for f in body["features"]),
+    )
+    check(
+        "map: no heavy fields",
+        all("description" not in f["properties"] for f in body["features"]),
+    )
 
     r = await http.get(f"{API}/properties/facets")
     body = r.json()
-    check("facets: total matches SQL count",
-          body["total"] == total, f"api={body['total']} sql={total}")
+    check(
+        "facets: total matches SQL count",
+        body["total"] == total,
+        f"api={body['total']} sql={total}",
+    )
     type_facets = {fv["value"]: fv["count"] for fv in body["property_type"]}
-    sql_types = dict(probe.all(
-        "SELECT property_type, count(*) FROM properties "
-        "WHERE is_active GROUP BY property_type"
-    ))
-    check("facets: property_type counts match SQL",
-          type_facets == {k: int(v) for k, v in sql_types.items()},
-          f"api={type_facets} sql={sql_types}")
+    sql_types = {
+        row[0]: int(row[1])
+        for row in await probe.all(
+            "SELECT property_type, count(*) FROM properties "
+            "WHERE is_active GROUP BY property_type"
+        )
+    }
+    check(
+        "facets: property_type counts match SQL",
+        type_facets == sql_types,
+        f"api={type_facets} sql={sql_types}",
+    )
     bands = {fv["value"]: fv["count"] for fv in body["price_band"]}
     non_empty_band = next((b for b, c in bands.items() if c > 0), None)
     if non_empty_band:
-        expected = expected_price_band_count(probe, non_empty_band)
-        check(f"facets: price band '{non_empty_band}' matches SQL",
-              bands[non_empty_band] == expected,
-              f"api={bands[non_empty_band]} sql={expected}")
+        expected = await expected_price_band_count(probe, non_empty_band)
+        check(
+            f"facets: price band '{non_empty_band}' matches SQL",
+            bands[non_empty_band] == expected,
+            f"api={bands[non_empty_band]} sql={expected}",
+        )
     # disjunctive: filtering one type must not zero the other types' counts
     if anchor:
-        r = await http.get(f"{API}/properties/facets",
-                           params=[("property_type", anchor[1])])
-        types2 = {fv["value"]: fv["count"] for fv in r.json()["property_type"]}
+        r = await http.get(
+            f"{API}/properties/facets", params=[("property_type", anchor[1])]
+        )
+        types2 = {
+            fv["value"]: fv["count"] for fv in r.json()["property_type"]
+        }
         others = {t: c for t, c in types2.items() if t != anchor[1]}
-        check("facets: disjunctive (other types stay visible)",
-              sum(others.values()) > 0, str(types2))
+        check(
+            "facets: disjunctive (other types stay visible)",
+            sum(others.values()) > 0,
+            str(types2),
+        )
 
     r = await http.get(f"{API}/properties/price-stats")
     body = r.json()
-    expected_stats = expected_price_stats(probe)
-    check("price-stats: count matches SQL",
-          body["count"] == expected_stats["count"],
-          f"api={body['count']} sql={expected_stats['count']}")
-    check("price-stats: min/max match SQL",
-          body["min_price"] == expected_stats["min_price"]
-          and body["max_price"] == expected_stats["max_price"],
-          f"api=({body['min_price']}, {body['max_price']}) "
-          f"sql=({expected_stats['min_price']}, {expected_stats['max_price']})")
-    check("price-stats: median present",
-          body["median_price"] is not None or body["count"] == 0)
+    expected_stats = await expected_price_stats(probe)
+    check(
+        "price-stats: count matches SQL",
+        body["count"] == expected_stats["count"],
+        f"api={body['count']} sql={expected_stats['count']}",
+    )
+    check(
+        "price-stats: min/max match SQL",
+        body["min_price"] == expected_stats["min_price"]
+        and body["max_price"] == expected_stats["max_price"],
+        f"api=({body['min_price']}, {body['max_price']}) "
+        f"sql=({expected_stats['min_price']}, {expected_stats['max_price']})",
+    )
+    check(
+        "price-stats: median present",
+        body["median_price"] is not None or body["count"] == 0,
+    )
 
     r = await http.get(f"{API}/properties/count")
-    check("count: matches list total",
-          r.json()["total"] == total, r.text)
+    check("count: matches list total", r.json()["total"] == total, r.text)
 
-    r = await http.get(f"{API}/properties/developers",
-                       params=[("prefix", (developer or "a")[:3])])
-    check("developers: autocomplete executes", r.status_code == 200, r.text[:150])
+    r = await http.get(
+        f"{API}/properties/developers",
+        params=[("prefix", (developer or "a")[:3])],
+    )
+    check(
+        "developers: autocomplete executes",
+        r.status_code == 200,
+        r.text[:150],
+    )
 
     print("\n── properties: detail ──")
     if anchor:
         prop_id = anchor[0]
         r = await http.get(f"{API}/properties/{prop_id}")
         body = r.json()
-        sql_listings = int(probe.scalar(
-            "SELECT count(*) FROM scraped_listings WHERE property_id = %s",
-            (prop_id,),
-        ) or 0)
-        check("detail: 200 with listings",
-              r.status_code == 200 and len(body["listings"]) == sql_listings,
-              f"api={len(body.get('listings', []))} sql={sql_listings}")
-        check("detail: financials on listings",
-              all(ad["financials"] is not None for ad in body["listings"])
-              or sql_listings == 0)
+        sql_listings = int(
+            await probe.scalar(
+                "SELECT count(*) FROM scraped_listings WHERE property_id = $1",
+                (prop_id,),
+            )
+            or 0
+        )
+        check(
+            "detail: 200 with listings",
+            r.status_code == 200 and len(body["listings"]) == sql_listings,
+            f"api={len(body.get('listings', []))} sql={sql_listings}",
+        )
+        check(
+            "detail: financials on listings",
+            all(ad["financials"] is not None for ad in body["listings"])
+            or sql_listings == 0,
+        )
     else:
         skip("detail checks", "no anchor property")
     r = await http.get(f"{API}/properties/99999999")
-    check("detail: 404 envelope",
-          r.status_code == 404 and r.json()["error"]["code"] == "not_found")
+    check(
+        "detail: 404 envelope",
+        r.status_code == 404 and r.json()["error"]["code"] == "not_found",
+    )
 
     print("\n── locations ──")
     r = await http.get(f"{API}/locations/tree")
     body = r.json()
-    sql_govs = int(probe.scalar(
-        "SELECT count(DISTINCT governorate) FROM locations") or 0)
-    check("tree: governorate count matches SQL",
-          len(body["governorates"]) == sql_govs,
-          f"api={len(body['governorates'])} sql={sql_govs}")
-    sql_total = int(probe.scalar(
-        "SELECT count(*) FROM properties WHERE is_active") or 0)
-    check("tree: total_properties matches SQL",
-          body["total_properties"] == sql_total,
-          f"api={body['total_properties']} sql={sql_total}")
+    sql_govs = int(
+        await probe.scalar("SELECT count(DISTINCT governorate) FROM locations")
+        or 0
+    )
+    check(
+        "tree: governorate count matches SQL",
+        len(body["governorates"]) == sql_govs,
+        f"api={len(body['governorates'])} sql={sql_govs}",
+    )
+    sql_total = int(
+        await probe.scalar("SELECT count(*) FROM properties WHERE is_active")
+        or 0
+    )
+    check(
+        "tree: total_properties matches SQL",
+        body["total_properties"] == sql_total,
+        f"api={body['total_properties']} sql={sql_total}",
+    )
 
     # autocomplete: prefix of a real compound, and trigram typo tolerance
     if compound:
-        r = await http.get(f"{API}/locations/search",
-                           params=[("q", compound[:5])])
-        check("locations: autocomplete prefix",
-              any(item.get("compound") == compound for item in r.json()),
-              r.text[:200])
-        typoed = compound[:3] + compound[-2:] if len(compound) > 6 else compound
+        r = await http.get(
+            f"{API}/locations/search", params=[("q", compound[:5])]
+        )
+        check(
+            "locations: autocomplete prefix",
+            any(item.get("compound") == compound for item in r.json()),
+            r.text[:200],
+        )
+        typoed = (
+            compound[:3] + compound[-2:] if len(compound) > 6 else compound
+        )
         r = await http.get(f"{API}/locations/search", params=[("q", typoed)])
-        check("locations: trigram similarity executes",
-              r.status_code == 200, r.text[:200])
+        check(
+            "locations: trigram similarity executes",
+            r.status_code == 200,
+            r.text[:200],
+        )
 
     if boundary_loc:
         r = await http.get(f"{API}/locations/{boundary_loc[0]}/boundary")
         body = r.json()
-        check("locations: boundary polygon GeoJSON",
-              r.status_code == 200 and body["geometry"]["type"] == "Polygon"
-              and len(body["geometry"]["coordinates"][0]) >= 4, r.text[:200])
+        check(
+            "locations: boundary polygon GeoJSON",
+            r.status_code == 200
+            and body["geometry"]["type"] == "Polygon"
+            and len(body["geometry"]["coordinates"][0]) >= 4,
+            r.text[:200],
+        )
     else:
         skip("locations: boundary", "no location with boundary")
 
-    no_boundary = probe.scalar(
+    no_boundary = await probe.scalar(
         "SELECT id FROM locations WHERE boundary IS NULL ORDER BY id LIMIT 1"
     )
     if no_boundary:
         r = await http.get(f"{API}/locations/{no_boundary}/boundary")
-        check("locations: boundary 404 when none",
-              r.status_code == 404
-              and r.json()["error"]["code"] == "not_found")
+        check(
+            "locations: boundary 404 when none",
+            r.status_code == 404 and r.json()["error"]["code"] == "not_found",
+        )
 
-    some_loc = probe.scalar("SELECT id FROM locations ORDER BY id LIMIT 1")
+    some_loc = await probe.scalar("SELECT id FROM locations ORDER BY id LIMIT 1")
     if some_loc:
         r = await http.get(f"{API}/locations/{some_loc}")
-        check("locations: detail executes",
-              r.status_code == 200 and "property_count" in r.json(), r.text[:200])
+        check(
+            "locations: detail executes",
+            r.status_code == 200 and "property_count" in r.json(),
+            r.text[:200],
+        )
 
     print("\n── stats & meta ──")
     if stat_row:
-        loc_id, ptype = stat_row
-        r = await http.get(f"{API}/stats/market",
-                           params=[("location_ids", str(loc_id))])
-        series = [s for s in r.json()["series"]
-                  if s["property_type"] == ptype]
-        sql_points = probe.all(
+        loc_id, ptype = stat_row[0], stat_row[1]
+        r = await http.get(
+            f"{API}/stats/market", params=[("location_ids", str(loc_id))]
+        )
+        series = [
+            s for s in r.json()["series"] if s["property_type"] == ptype
+        ]
+        sql_points = await probe.all(
             "SELECT stat_month FROM market_stats "
-            "WHERE location_id = %s AND property_type = %s "
+            "WHERE location_id = $1 AND property_type = $2 "
             "ORDER BY stat_month",
             (loc_id, ptype),
         )
         if series and sql_points:
             months = [p["stat_month"] for p in series[0]["points"]]
-            check("stats: series months chronological & complete",
-                  months == [d.isoformat() for d, in sql_points],
-                  f"api={months} sql={[str(d) for d, in sql_points]}")
+            check(
+                "stats: series months chronological & complete",
+                months == [row[0].isoformat() for row in sql_points],
+                f"api={months} sql={[str(row[0]) for row in sql_points]}",
+            )
         else:
             skip("stats: series content", "empty series for anchor slice")
     else:
@@ -900,10 +1101,12 @@ async def _run_checks(http, probe: DataProbe) -> None:
     r = await http.get(f"{API}/stats/market/summary")
     body = r.json()
     if body["rows"]:
-        sql_latest = probe.scalar("SELECT max(stat_month) FROM market_stats")
-        check("stats: summary latest month",
-              body["stat_month"] == str(sql_latest),
-              f"api={body['stat_month']} sql={sql_latest}")
+        sql_latest = await probe.scalar("SELECT max(stat_month) FROM market_stats")
+        check(
+            "stats: summary latest month",
+            body["stat_month"] == str(sql_latest),
+            f"api={body['stat_month']} sql={sql_latest}",
+        )
         avgs = [float(row["avg_price_per_m2"]) for row in body["rows"]]
         check("stats: summary ranked desc", avgs == sorted(avgs, reverse=True))
     else:
@@ -911,52 +1114,72 @@ async def _run_checks(http, probe: DataProbe) -> None:
 
     r = await http.get(f"{API}/meta")
     body = r.json()
-    check("meta: vocabularies",
-          "apartment" in body["vocabularies"]["property_type"]
-          and "shared_pool" in body["vocabularies"]["amenities"])
+    check(
+        "meta: vocabularies",
+        "apartment" in body["vocabularies"]["property_type"]
+        and "shared_pool" in body["vocabularies"]["amenities"],
+    )
     check("meta: price bands", len(body["price_bands"]) == 8)
     sql_platforms = {
-        p for p, in probe.all("SELECT DISTINCT platform FROM scraped_listings")
+        row[0]
+        for row in await probe.all("SELECT DISTINCT platform FROM scraped_listings")
     }
-    check("meta: platforms match SQL",
-          {p["platform"] for p in body["platforms"]} == sql_platforms,
-          f"api={sorted({p['platform'] for p in body['platforms']})} "
-          f"sql={sorted(sql_platforms)}")
+    check(
+        "meta: platforms match SQL",
+        {p["platform"] for p in body["platforms"]} == sql_platforms,
+        f"api={sorted({p['platform'] for p in body['platforms']})} "
+        f"sql={sorted(sql_platforms)}",
+    )
 
     print("\n── internal & app-level ──")
     r = await http.get("/internal/health")
     check("internal: unauthenticated 403", r.status_code == 403)
-    r = await http.get("/internal/health",
-                       headers={"Authorization": "Bearer verify-secret"})
+    r = await http.get(
+        "/internal/health", headers={"Authorization": "Bearer verify-secret"}
+    )
     body = r.json()
-    check("internal: deep health ok (DB + version)",
-          r.status_code == 200 and body["status"] == "ok"
-          and body["checks"]["database"]["ok"] is True, json.dumps(body))
-    r = await http.post("/internal/cache/clear",
-                        headers={"X-Internal-Secret": "verify-secret"})
+    check(
+        "internal: deep health ok (DB + version)",
+        r.status_code == 200
+        and body["status"] == "ok"
+        and body["checks"]["database"]["ok"] is True,
+        json.dumps(body),
+    )
+    r = await http.post(
+        "/internal/cache/clear",
+        headers={"X-Internal-Secret": "verify-secret"},
+    )
     check("internal: cache clear", r.status_code == 200, r.text[:200])
 
     r = await http.get("/health")
     check("health: static 200", r.json() == {"status": "ok"})
 
-    r = await http.get(f"{API}/properties",
-                       headers={"Origin": "https://demo.example.com"})
-    check("cors: allowed origin",
-          r.headers.get("access-control-allow-origin")
-          == "https://demo.example.com")
+    r = await http.get(
+        f"{API}/properties", headers={"Origin": "https://demo.example.com"}
+    )
+    check(
+        "cors: allowed origin",
+        r.headers.get("access-control-allow-origin")
+        == "https://demo.example.com",
+    )
 
-    r = await http.get(f"{API}/properties",
-                       params=[("property_type", "xwing")])
-    check("validation: 422 envelope",
-          r.status_code == 422
-          and r.json()["error"]["code"] == "validation_error")
+    r = await http.get(
+        f"{API}/properties", params=[("property_type", "xwing")]
+    )
+    check(
+        "validation: 422 envelope",
+        r.status_code == 422
+        and r.json()["error"]["code"] == "validation_error",
+    )
 
     r1 = await http.get(f"{API}/properties?limit=3&sort=price_asc")
     r2 = await http.get(f"{API}/properties?limit=3&sort=price_asc")
     check("cache: identical responses", r1.json() == r2.json())
 
-    check("request-id: echoed on every response",
-          "x-request-id" in {k.lower() for k in r2.headers})
+    check(
+        "request-id: echoed on every response",
+        "x-request-id" in {k.lower() for k in r2.headers},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1082,7 +1305,8 @@ async def seed_fixture(asyncpg_url: str) -> None:
 
     from src.db.models import Financial, Location, MarketStat, Property, ScrapedListing
 
-    engine = create_async_engine(asyncpg_url)
+    clean_url, connect_args = split_asyncpg_ssl(asyncpg_url)
+    engine = create_async_engine(clean_url, connect_args=connect_args)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
     async with session_factory() as session:
@@ -1195,8 +1419,6 @@ def main() -> int:
     database_url = resolve_target_url(args.database_url)
     asyncpg_url = to_asyncpg_url(database_url)
     # Never print the URL itself (it carries credentials).
-    from urllib.parse import urlparse
-
     target = urlparse(
         database_url.replace("postgresql+asyncpg://", "postgresql://")
     )
@@ -1212,11 +1434,7 @@ def main() -> int:
         asyncio.run(seed_fixture(asyncpg_url))
 
     print("\n── server & schema ──")
-    conn = make_admin_conn(database_url)
-    try:
-        verify_server(conn, expect_major=args.expect_pg_major)
-    finally:
-        conn.close()
+    asyncio.run(verify_schema(asyncpg_url, expect_major=args.expect_pg_major))
 
     print("\n── exercising API ──")
     asyncio.run(exercise_api(asyncpg_url, args.internal_secret))
