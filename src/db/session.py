@@ -58,12 +58,31 @@ def _is_pooler_url(url: URL) -> bool:
     return _POOLER_HOST_MARKER in host
 
 
+def _is_local_url(url: URL) -> bool:
+    """True for loopback targets — the CI service container, a local
+    compose stack, a dev Postgres on localhost. Forcing ``ssl=require``
+    on these is exactly the CI failure mode: the plain-TCP server answers
+    ``N`` to the SSLRequest and asyncpg (non-advisory mode) raises
+    ``ConnectionError: PostgreSQL server ... rejected SSL upgrade``."""
+    return (url.host or "").lower() in ("localhost", "127.0.0.1", "::1")
+
+
 def _is_postgres_url(url: URL) -> bool:
     """True for any postgres scheme — including the legacy ``postgres://``
     form, whose *backend name* SQLAlchemy reports as ``postgres`` (no
     ``ql``). Missing this would silently skip the pool, pre-ping and ssl
     arguments for a whole family of Neon URLs."""
     return url.get_backend_name() in ("postgresql", "postgres")
+
+
+def _url_sslmode(url: URL) -> str | None:
+    """The URL's explicit ``sslmode`` query parameter, if any (asyncpg
+    mode name; libpq aliases like ``ssl=true`` are out of scope — the
+    repo's URLs only ever use ``sslmode=``)."""
+    if not url.query:
+        return None
+    value = url.query.get("sslmode")
+    return value if isinstance(value, str) else None
 
 
 def _translate_sslmode(url: URL) -> URL:
@@ -96,16 +115,24 @@ def engine_kwargs(url: URL, settings: Settings) -> dict[str, Any]:
     name, an SSLContext, or None). Neon (and the repo's ``.env.example``)
     hand out URLs with ``?sslmode=require``, so the URL's ``sslmode``
     query parameter is translated to asyncpg's ``ssl`` argument instead
-    of leaking into ``connect()`` as an unexpected keyword.
+    of leaking into ``connect()`` as an unexpected keyword. URLs without
+    the parameter keep the Neon default (TLS) — *except* loopback hosts
+    (CI service container, local dev Postgres): a plain-TCP server there
+    answers ``N`` to the SSLRequest, and asyncpg's non-advisory
+    ``require`` mode turns that into ``ConnectionError: ...
+    rejected SSL upgrade`` (the live-verify CI failure). Those hosts get
+    ``ssl="disable"`` — asyncpg then skips SSL negotiation entirely.
     """
     kwargs: dict[str, Any] = {"echo": settings.db_echo}
     if _is_postgres_url(url):
         connect_args: dict[str, Any] = {}
-        sslmode = url.query.get("sslmode") if url.query else None
+        sslmode = _url_sslmode(url)
         if isinstance(sslmode, str):
             # asyncpg accepts the same mode names libpq does, minus
             # "prefer" (it maps to ssl=None — let asyncpg negotiate).
             connect_args["ssl"] = None if sslmode == "prefer" else sslmode
+        elif _is_local_url(url):
+            connect_args["ssl"] = "disable"  # loopback: no TLS to negotiate
         else:
             connect_args["ssl"] = "require"  # Neon requires TLS by default
         kwargs.update(
@@ -142,12 +169,14 @@ def create_db_engine(
             details={"scheme": url.split(":", 1)[0]},
         ) from error
 
+    # engine_kwargs must see the URL *with* its sslmode parameter still
+    # present (it mirrors the mode into connect_args['ssl']); the URL
+    # handed to create_async_engine is the translated (stripped) one so
+    # the parameter never reaches asyncpg.connect() as a keyword.
+    kwargs = engine_kwargs(parsed, settings)
     parsed = _translate_sslmode(parsed)
 
-    engine = create_async_engine(
-        parsed, **engine_kwargs(parsed, settings)
-    )
-
+    engine = create_async_engine(parsed, **kwargs)
     if _is_postgres_url(parsed):
         timeout_ms = settings.db_statement_timeout_ms
         event.listens_for(engine.sync_engine, "begin")(

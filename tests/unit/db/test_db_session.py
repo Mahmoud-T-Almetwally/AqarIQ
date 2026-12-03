@@ -87,6 +87,67 @@ class TestEngineKwargs:
         )
         assert kwargs["connect_args"]["ssl"] is None
 
+    def test_loopback_url_without_sslmode_disables_ssl(self, settings):
+        """The live-verify CI failure: a plain-TCP Postgres on localhost
+        (GitHub service container) answers ``N`` to the SSLRequest, and
+        forced ``ssl='require'`` turns that into ``ConnectionError: ...
+        rejected SSL upgrade``. Loopback URLs must default to no SSL."""
+        for host in ("localhost", "127.0.0.1", "[::1]"):
+            kwargs = engine_kwargs(
+                make_url(f"postgresql+asyncpg://u:p@{host}:5432/db"), settings
+            )
+            assert kwargs["connect_args"]["ssl"] == "disable", host
+
+    def test_explicit_sslmode_wins_over_loopback_default(self, settings):
+        """An explicit ``sslmode`` beats the loopback heuristic — e.g. a
+        TLS-terminating proxy in front of a localhost port."""
+        kwargs = engine_kwargs(
+            make_url("postgresql://u:p@localhost:5432/db?sslmode=require"),
+            settings,
+        )
+        assert kwargs["connect_args"]["ssl"] == "require"
+
+    def test_remote_host_without_sslmode_still_requires_tls(self, settings):
+        # The Neon default is untouched: no sslmode + non-loopback host.
+        kwargs = engine_kwargs(
+            make_url("postgresql://u:p@ep-x.neon.tech/db"), settings
+        )
+        assert kwargs["connect_args"]["ssl"] == "require"
+
+    def test_create_db_engine_honors_explicit_sslmode(
+        self, settings, monkeypatch
+    ):
+        """Ordering regression: ``create_db_engine`` used to strip the
+        URL's ``sslmode`` (via ``_translate_sslmode``) *before*
+        ``engine_kwargs`` read it, so every explicit mode — even
+        ``sslmode=disable`` — fell into the ``require`` default and the
+        parameter could never change anything. Capture what the builder
+        actually passes to ``create_async_engine``."""
+        captured = {}
+
+        def fake_engine(url, **kwargs):
+            captured["url"] = url
+            captured["kwargs"] = kwargs
+            return type(
+                "FakeEngine", (), {"sync_engine": property(lambda self: None)}
+            )()
+
+        monkeypatch.setattr(
+            "src.db.session.create_async_engine", fake_engine
+        )
+        monkeypatch.setattr(
+            "src.db.session.event.listens_for",
+            lambda target, identifier: (lambda fn: fn),
+        )
+        create_db_engine(
+            settings, url="postgresql+asyncpg://u:p@h/db?sslmode=disable"
+        )
+        # kwargs computed from the *unstripped* URL → ssl honored ...
+        assert captured["kwargs"]["connect_args"]["ssl"] == "disable"
+        # ... and the URL handed to create_async_engine is stripped, so
+        # sslmode never reaches asyncpg.connect() as a keyword.
+        assert "sslmode" not in captured["url"].query
+
     def test_translate_sslmode_strips_query_parameter(self):
         """SQLAlchemy forwards every URL query param to connect();
         sslmode must be removed so asyncpg never sees the keyword."""
