@@ -39,7 +39,7 @@ Everything below is mounted under the versioned prefix `/api/v1`
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /api/v1/stats/market` | Time series of EGP/m² per location × property type |
+| `GET /api/v1/stats/market` | Time series of EGP/m² per location × property type (unfiltered requests cap at the 12 busiest series by listing count; explicit filters are never capped) |
 | `GET /api/v1/stats/market/summary` | Latest snapshot month, ranked by avg EGP/m² |
 | `GET /api/v1/meta` | Frontend bootstrap: vocabularies, price bands, platforms |
 
@@ -147,7 +147,7 @@ a warning is logged and the query executes.
 
 ## Verification
 
-* `python -m pytest` — 809 unit tests (SQL compilation, repositories
+* `python -m pytest` — the unit suite (SQL compilation, repositories
   over sqlite, endpoints over fake repositories, app wiring, auth).
 * `PYTHONPATH=. python scripts/smoke_core.py` — offline smoke incl. the
   API surface against fakes (CI parity).

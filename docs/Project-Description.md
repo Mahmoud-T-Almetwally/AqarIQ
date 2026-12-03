@@ -14,7 +14,7 @@ Live scraping was **removed from the pipeline**: GitHub Actions runners originat
 
 1. **One-time local crawl** — `scrappers/` is a **development artifact**: kept in the repo for reference and dataset regeneration, never deployed. Its dependencies live in `requirements-scrapers.txt` (Scrapy, scrapy-playwright, playwright), deliberately outside the service's `requirements.txt`; CI keeps it import-clean (syntax gate + import check) so the artifact cannot rot.
 2. **Offline pipeline** — `python -m src.etl.pipeline --raw scrappers/unified_output.jsonl --out data/processed [--llm]`: Stages 1–7 with per-stage checkpoints, then market stats and the run manifest.
-3. **Idempotent seed** — `DATABASE_URL=... python scripts/seed_db.py`: locations get-or-create, listings/financials/stats upsert, properties rebuilt deterministically.
+3. **Idempotent seed** — `DATABASE_URL=... python scripts/seed_db.py`: locations get-or-create, listings/financials/stats upsert, properties rebuilt deterministically. This is also why migration 0005 can add its `NOT NULL` columns without a `server_default`: a pre-pivot database is never upgraded in place — every environment re-seeds from the static dataset (the accepted trade-off of the pivot).
 4. **Live verification** — `python scripts/verify_api_live.py --migrate [--seed-fixture]` runs the whole API against a real database; CI runs it on every push against a disposable Postgres 18 + PostGIS + pgvector service (see `.github/workflows/ci.yml`, job `live-verify`).
 
 Sections 1, 3, 7 and 8 below still describe the *target* live architecture; where they conflict with this note, this note is the current truth.
@@ -173,8 +173,7 @@ RealEstateAnalysis/
 │   │   ├── 0003_chat_tables.py
 │   │   ├── 0004_market_stats_hnsw.py
 │   │   ├── 0005_schema_pivot.py
-│   │   ├── 0006_agent_core.py
-│   │   └── 0007_rename_attached_files_constraint.py
+│   │   └── 0006_agent_core.py
 │   ├── env.py
 │   └── script.py.mako
 ├── data/                  # generated, gitignored — regenerate via
@@ -320,7 +319,6 @@ RealEstateAnalysis/
 │   └── conftest.py
 ├── web/
 ├── alembic.ini
-├── Dockerfile
 ├── .gitignore
 ├── LICENSE.txt
 ├── mypy.ini
@@ -346,7 +344,6 @@ Package responsibilities:
 - **`src/main.py`** — app factory + lifespan: starts the in-process MQ consumer.
 - **`tests/unit` · `tests/integration`** — pytest suites; integration tests run against real service containers.
 - **`web/`** — reserved for the Next.js frontend (Vercel); outside this document's scope.
-- **`Dockerfile`** — slim API image only; Playwright never ships in it (browsers run exclusively inside GitHub Actions).
 
 CI and the scheduled scrape, queue-drain, and keepalive workflows live in `.github/workflows/` (GitHub's conventional location, omitted from this tree).
 

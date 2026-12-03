@@ -351,7 +351,7 @@ uses `utility_json`; the dashboard itself.
 
 ## 10. Verification
 
-* `python -m pytest` — 809 unit tests (all sessions' additions included;
+* `python -m pytest` — the unit suite (all sessions' additions included;
   catalog, rings, telemetry windows/persistence, routing, pool
   failover, client ring mode, usage API + lifespan wiring).
 * `ruff check src/ tests/` and `mypy` (src/) — clean.

@@ -124,7 +124,7 @@ See `.env.example` § "Agent chat": `RATE_LIMIT_*` (five knobs),
 
 ## 7. Verification
 
-* `python -m pytest` — 799 unit tests (731 pre-existing + 68 agent-layer:
+* `python -m pytest` — the unit suite (grew with each agent session:
   state snapshotting, blocks/SSE frames, heuristic intent over Arabic
   and English, guardrail verdicts, rate-limit windows (memory + Redis),
   RRF fusion, filter projection, chart builders, survey template +
