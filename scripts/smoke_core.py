@@ -142,7 +142,7 @@ def storage_smoke(settings: Settings) -> None:
             "GENERATED ALWAYS AS (to_tsvector('simple', title_normalized))",
         ]
         missing = [m for m in markers if m not in sql]
-        print(f"alembic OK: chain 0001→0004 renders ({len(sql.splitlines())} SQL lines)"
+        print(f"alembic OK: chain 0001→head renders ({len(sql.splitlines())} SQL lines)"
               + (f"; MISSING {missing}" if missing else ""))
     finally:
         os.environ.pop("DATABASE_URL", None)
@@ -421,6 +421,11 @@ async def chat_smoke() -> None:
             if row is not None:
                 row["state"] = snapshot
 
+        async def touch_session(self, session_id):
+            row = self.sessions.get(str(session_id))
+            if row is not None:
+                row["last_active_at"] = "now"
+
         async def count_session_attachments(self, session_id):
             return sum(
                 len(m.get("attached_files") or [])
@@ -516,7 +521,7 @@ async def chat_smoke() -> None:
         sid = r.json()["session"]["id"]
         ok += 1
         r = await client.post(
-            f"{API}/sessions", json={"message": "hello"}
+            f"{API}/sessions", json={"message": "hello", "stream": False}
         )
         assert r.json()["envelope"]["blocks"]
         ok += 1

@@ -44,7 +44,13 @@ Usage::
     python scripts/verify_api_live.py --database-url postgresql://...
 
 Environment: ``DATABASE_URL`` (or the repo ``.env``) must point at a
-database with the migrations applied. CI never runs this script.
+database with the migrations applied. CI runs this script on every push
+against a disposable Postgres 18 + PostGIS + pgvector service with
+``--migrate --seed-fixture`` (job ``live-verify`` in
+.github/workflows/ci.yml) — that is the only tier that exercises the
+Postgres-only behaviors (FTS tokenization, JSONB containment, PostGIS,
+HNSW, ``percentile_cont``). Locally, point it at a scratch branch, never
+the production database, when using ``--seed-fixture``.
 """
 
 from __future__ import annotations
