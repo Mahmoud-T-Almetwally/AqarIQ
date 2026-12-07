@@ -7,9 +7,15 @@
  *   2. The system preference (prefers-color-scheme).
  *   3. Dark — the default.
  *
+ * The UI itself only ever switches between dark and light (no third
+ * "system" stop): the system preference is the *default*, and once the
+ * user toggles, their explicit choice wins and is stored.
+ *
  * An inline script in index.html applies the class before first paint to
  * avoid a flash; this module keeps React state in sync and toggles.
  */
+
+import { useEffect, useState } from "react";
 
 export type ThemeChoice = "dark" | "light" | "system";
 
@@ -54,4 +60,27 @@ export function watchSystemTheme(onChange: (theme: "dark" | "light") => void) {
   };
   mq.addEventListener("change", handler);
   return () => mq.removeEventListener("change", handler);
+}
+
+/**
+ * The currently resolved theme ("dark" | "light"), kept live: the toggle
+ * in the top bar flips the class on <html>, so a MutationObserver (not
+ * just the media query) is what catches every change. Consumers (map
+ * tiles, charts) re-render off this.
+ */
+export function useResolvedTheme(): Exclude<ThemeChoice, "system"> {
+  const [theme, setTheme] = useState<Exclude<ThemeChoice, "system">>(() => resolveTheme());
+
+  useEffect(() => {
+    const sync = () => setTheme(document.documentElement.classList.contains("dark") ? "dark" : "light");
+    const obs = new MutationObserver(sync);
+    obs.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
+    const stop = watchSystemTheme((t) => setTheme(t));
+    return () => {
+      obs.disconnect();
+      stop();
+    };
+  }, []);
+
+  return theme;
 }

@@ -12,6 +12,12 @@ const NAV = [
 export function AppShell({ children }: { children: React.ReactNode }) {
   const { pathname } = useLocation();
   const isBrowse = pathname.startsWith("/browse");
+  // Browse & chat are full-height app surfaces (the map/chat panes size
+  // to the viewport below the top bar). A footer after them only creates
+  // dead scroll space below the fold, so it renders on the home page
+  // only — there it is always in view at the end of the page.
+  const isAppPage = pathname.startsWith("/browse") || pathname.startsWith("/chat");
+  const showFooter = !isAppPage;
 
   return (
     <div className="flex min-h-screen flex-col">
@@ -53,25 +59,27 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
       <main className="flex flex-1 flex-col">{children}</main>
 
-      <footer className="border-t border-line bg-surface">
-        <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-2 px-4 py-4 text-xs text-faint sm:flex-row">
-          <p>
-            AqarIQ — demo portfolio project. Data: a static crawl snapshot
-            (Nawy · PropertyFinder), not live listings.
-          </p>
-          <p className="flex items-center gap-3">
-            <a
-              href="https://github.com/Mahmoud-T-Almetwally/AqarIQ"
-              target="_blank"
-              rel="noreferrer noopener"
-              className="hover:text-accent"
-            >
-              GitHub
-            </a>
-            <span>Free-tier stack · Render · Neon · Upstash</span>
-          </p>
-        </div>
-      </footer>
+      {showFooter && (
+        <footer className="border-t border-line bg-surface">
+          <div className="mx-auto flex max-w-7xl flex-col items-center justify-between gap-2 px-4 py-4 text-xs text-faint sm:flex-row">
+            <p>
+              AqarIQ — demo portfolio project. Data: a static crawl snapshot
+              (Nawy · PropertyFinder), not live listings.
+            </p>
+            <p className="flex items-center gap-3">
+              <a
+                href="https://github.com/Mahmoud-T-Almetwally/AqarIQ"
+                target="_blank"
+                rel="noreferrer noopener"
+                className="hover:text-accent"
+              >
+                GitHub
+              </a>
+              <span>Free-tier stack · Render · Neon · Upstash</span>
+            </p>
+          </div>
+        </footer>
+      )}
     </div>
   );
 }

@@ -182,24 +182,26 @@ export default function BrowsePage() {
       <div className="relative flex min-h-0 flex-1">
         {/* floating sidebar (desktop) */}
         <div className="pointer-events-none absolute inset-y-3 left-3 z-20 hidden w-80 lg:block">
+          {/* collapse tab straddling the panel's right edge — a sibling
+           * of the overflow-hidden panel (which clipped the old in-panel
+           * button in half) */}
+          {sidebarOpen && (
+            <button
+              type="button"
+              className="pointer-events-auto absolute left-full top-8 z-10 grid h-7 w-7 -translate-x-1/2 place-items-center rounded-full border border-line bg-surface text-muted shadow hover:text-ink"
+              onClick={() => setSidebarOpen(false)}
+              aria-label="Collapse filters"
+            >
+              <IconChevronLeft size={14} />
+            </button>
+          )}
           <div
             className={`sheet-panel pointer-events-auto flex h-full flex-col overflow-hidden rounded-xl border border-line bg-surface/95 shadow-xl backdrop-blur ${
-              sidebarOpen ? "" : "w-14"
+              sidebarOpen ? "w-80" : "w-14"
             }`}
           >
             {sidebarOpen ? (
-              <>
-                <FilterControls {...filterProps} />
-                <button
-                  type="button"
-                  className="absolute -right-3 top-4 grid h-6 w-6 place-items-center rounded-full border border-line bg-surface text-muted shadow hover:text-ink"
-                  style={{ transform: "none" }}
-                  onClick={() => setSidebarOpen(false)}
-                  aria-label="Collapse filters"
-                >
-                  <IconChevronLeft size={13} />
-                </button>
-              </>
+              <FilterControls {...filterProps} />
             ) : (
               <button
                 type="button"
@@ -219,9 +221,12 @@ export default function BrowsePage() {
           </div>
         </div>
 
-        {/* main pane */}
+        {/* main pane — `z-0` gives the map its own stacking context so
+         * Leaflet's internal z-index panes (tiles 200, popups 700, zoom
+         * control 800) stay inside it, below the floating sidebar and
+         * drawers, instead of painting over them */}
         {view === "map" ? (
-          <div className="h-full w-full">
+          <div className="relative z-0 h-full w-full">
             <MapView
               mapData={mapData}
               loading={loading}

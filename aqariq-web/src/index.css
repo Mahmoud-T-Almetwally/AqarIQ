@@ -169,6 +169,17 @@
   }
 }
 
+/* Frosted section panels (landing page) — translucent surfaces blurred
+ * over their content, so the Egypt outline behind stays the page-wide
+ * background while text keeps its contrast. */
+.aq-glass {
+  border: 1px solid color-mix(in srgb, var(--line) 75%, transparent);
+  background: color-mix(in srgb, var(--surface) 45%, transparent);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  border-radius: 1rem;
+}
+
 /* Leaflet dark-mode fixes: default tiles/markers assume a light page. */
 .leaflet-container {
   background: var(--surface-2);
@@ -196,28 +207,74 @@
   color: var(--text-faint) !important;
 }
 
-/* Property marker pins */
-.aq-pin {
-  display: grid;
-  place-items: center;
+/* Property markers: simple themed dots (replacing the price pills) */
+.aq-dot {
+  display: block;
+  width: 12px;
+  height: 12px;
   border-radius: 9999px;
-  border: 1.5px solid var(--accent);
-  background: var(--surface);
-  color: var(--text);
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1;
-  padding: 3px 6px;
-  white-space: nowrap;
-  box-shadow: 0 2px 8px hsl(var(--shadow-color) / 0.35);
-  transition: transform 0.15s ease, background 0.15s ease;
-}
-.aq-pin:hover,
-.aq-pin-active {
   background: var(--accent);
-  color: var(--accent-contrast);
-  transform: scale(1.12);
-  z-index: 1000;
+  border: 2px solid var(--surface);
+  box-shadow: 0 1px 4px hsl(var(--shadow-color) / 0.45);
+  transition: transform 0.15s ease, background 0.15s ease;
+  cursor: pointer;
+}
+.aq-dot:hover {
+  transform: scale(1.4);
+}
+.aq-dot-active {
+  transform: scale(1.5);
+  background: var(--accent-hover);
+  box-shadow:
+    0 0 0 4px var(--accent-soft),
+    0 1px 6px hsl(var(--shadow-color) / 0.5);
+}
+
+/* Egypt backdrop (landing page) — outline, Nile, scroll-driven spark.
+ * All colors come from the theme tokens so it flips with dark mode. */
+.aq-egypt-outline {
+  fill: color-mix(in srgb, var(--surface-2) 45%, transparent);
+  stroke: color-mix(in srgb, var(--text-faint) 60%, transparent);
+  stroke-width: 2.2;
+  stroke-linejoin: round;
+}
+.aq-nile {
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.aq-nile-glow {
+  stroke: var(--accent);
+  stroke-opacity: 0.2;
+  stroke-width: 24;
+}
+.aq-nile-river {
+  stroke: var(--accent);
+  stroke-opacity: 0.8;
+  stroke-width: 6;
+}
+.aq-spark-halo {
+  fill: var(--accent);
+  opacity: 0.45;
+  filter: blur(6px);
+  animation: aq-spark-pulse 2.8s ease-in-out infinite;
+}
+.aq-spark-core {
+  fill: var(--accent);
+  opacity: 1;
+}
+.aq-spark-center {
+  fill: #ffffff;
+  opacity: 1;
+}
+@keyframes aq-spark-pulse {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 0.6;
+  }
 }
 
 /* Range slider (price/size filters) */
@@ -301,6 +358,14 @@ input[type="range"] {
   .aq-pulse,
   .sheet-panel {
     animation: none;
+    transition: none;
+  }
+  .aq-spark-halo {
+    animation: none;
+  }
+  .aq-dot,
+  .aq-dot:hover,
+  .aq-dot-active {
     transition: none;
   }
 }

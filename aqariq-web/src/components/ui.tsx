@@ -1,7 +1,7 @@
 /** Small shared UI atoms: spinner, skeleton, pill badge, theme toggle. */
 import { useEffect, useState } from "react";
 import { IconMoon, IconSun } from "./icons";
-import { setTheme, watchSystemTheme, type ThemeChoice } from "../theme";
+import { setTheme, resolveTheme, watchSystemTheme } from "../theme";
 
 export function Spinner({ size = 16, className = "" }: { size?: number; className?: string }) {
   return (
@@ -48,40 +48,34 @@ export function Badge({
   );
 }
 
-/** Theme toggle: system → dark → light cycle, synced with the manager. */
+/** Theme toggle: switches between dark and light only — no third
+ * "system" stop. The system preference infers the starting state (the
+ * manager resolves it before first paint); once the user clicks, the
+ * explicit choice is stored and wins. */
 export function ThemeToggle() {
-  const [choice, setChoice] = useState<ThemeChoice>(() => {
-    const stored = localStorage.getItem("aqariq-theme");
-    return stored === "dark" || stored === "light" ? stored : "system";
-  });
+  const [theme, setThemeState] = useState(() => resolveTheme());
 
   useEffect(() => {
-    return watchSystemTheme(() => {
-      /* the manager applies it; nothing to track in "system" mode */
-    });
+    // While no explicit override is stored, keep the icon honest when
+    // the system preference flips.
+    return watchSystemTheme((t) => setThemeState(t));
   }, []);
 
-  const next: Record<ThemeChoice, ThemeChoice> = {
-    system: "dark",
-    dark: "light",
-    light: "system",
-  };
-
-  const label = choice === "system" ? "Theme: system" : choice === "dark" ? "Theme: dark" : "Theme: light";
+  const label = theme === "dark" ? "Theme: dark" : "Theme: light";
 
   return (
     <button
       type="button"
       onClick={() => {
-        const n = next[choice];
-        setTheme(n);
-        setChoice(n);
+        const next = theme === "dark" ? "light" : "dark";
+        setTheme(next);
+        setThemeState(next);
       }}
       className="btn-ghost h-9 w-9 !p-0"
       title={label}
       aria-label={label}
     >
-      {choice === "light" ? <IconSun size={16} /> : <IconMoon size={16} />}
+      {theme === "light" ? <IconSun size={16} /> : <IconMoon size={16} />}
     </button>
   );
 }

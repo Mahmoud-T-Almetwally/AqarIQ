@@ -101,7 +101,6 @@ export default function ChatPage() {
   const [uploading, setUploading] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
-  const historyLoaded = useRef<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const messagesLeft = quota?.remaining?.messages?.day;
@@ -123,16 +122,12 @@ export default function ChatPage() {
       .catch(() => setSessions([]));
   }, [refreshQuota]);
 
-  // -- session bootstrap: reuse last session's history -----------------------------
-  useEffect(() => {
-    if (sessionId === null && sessions.length > 0) {
-      void loadSession(sessions[0].id);
-    }
-  }, [sessions, sessionId]);
+  // The page opens as a NEW conversation (no session auto-loaded): the
+  // sidebar's history is one click away, and the composer's first
+  // message POST /chat/sessions creates the session server-side.
 
   const loadSession = useCallback(async (id: string) => {
     setSessionId(id);
-    historyLoaded.current = id;
     try {
       const { messages } = await fetchSessionMessages(id, 100);
       const rebuilt: Turn[] = [];
@@ -154,10 +149,10 @@ export default function ChatPage() {
     setSidebarOpen(false);
   }, []);
 
+  /** Back to a fresh conversation — the next send creates a new session. */
   const newSession = useCallback(() => {
     setSessionId(null);
     setTurns([]);
-    historyLoaded.current = null;
     setSidebarOpen(false);
   }, []);
 
@@ -412,9 +407,12 @@ export default function ChatPage() {
   return (
     <div className="relative flex h-[calc(100vh-3.5rem)]">
       {/* ------------------------------------------------- sessions sidebar */}
+      {/* Mobile-only rail button (full app-bar height) that reveals the
+       * sidebar — on desktop the sidebar is static, so it never renders
+       * there (it used to, covering the "Conversations" header). */}
       <button
         type="button"
-        className={`fixed left-0 top-14 z-30 h-10 w-10 place-items-center border-b border-r border-line bg-surface text-muted hover:text-ink ${sidebarOpen ? "hidden lg:grid" : "grid"}`}
+        className={`fixed left-0 top-14 z-30 grid h-14 w-11 place-items-center border-b border-r border-line bg-surface text-muted hover:text-ink ${sidebarOpen ? "hidden" : "grid lg:hidden"}`}
         onClick={() => setSidebarOpen(true)}
         aria-label="Open sessions"
       >
@@ -432,25 +430,16 @@ export default function ChatPage() {
           <span className="text-xs font-semibold uppercase tracking-wide text-muted">
             Conversations
           </span>
-          <div className="flex items-center gap-1">
-            <button
-              type="button"
-              className="btn-ghost h-7 w-7 !p-0"
-              onClick={newSession}
-              title="New conversation"
-              aria-label="New conversation"
-            >
-              <IconPlus size={14} />
-            </button>
-            <button
-              type="button"
-              className="btn-ghost h-7 w-7 !p-0 lg:hidden"
-              onClick={() => setSidebarOpen(false)}
-              aria-label="Close sessions"
-            >
-              <IconX size={14} />
-            </button>
-          </div>
+          {/* one "New conversation" button lives right below, above the
+           * list — no duplicate here, only the mobile close affordance */}
+          <button
+            type="button"
+            className="btn-ghost h-7 w-7 !p-0 lg:hidden"
+            onClick={() => setSidebarOpen(false)}
+            aria-label="Close sessions"
+          >
+            <IconX size={14} />
+          </button>
         </div>
         <div className="scroll-thin flex-1 overflow-y-auto p-2">
           <button

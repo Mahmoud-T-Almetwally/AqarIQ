@@ -6,13 +6,14 @@ This app consumes the FastAPI backend (repo root: `src/`, `alembic/`, see
 
 | Route | What it is |
 |---|---|
-| `/` | Landing page — project info, features, demo warnings, technology, live market leaderboard |
+| `/` | Landing page — frosted panels over an Egypt/Nile backdrop, features, demo warnings, phased tech roadmap, market leaderboard chart |
 | `/browse` | Map-first property search (default) with a rows/table alternative, floating filter sidebar, mobile swipe-up filter sheet |
 | `/chat` | The AI analyst — SSE streaming chat with live tool activity, property carousels, Chart.js charts, surveys, and report downloads |
 
 **Stack:** React 19 · TypeScript · Vite 8 · Tailwind CSS v4 · react-leaflet 5
-(OSM tiles) · Chart.js 4 (react-chartjs-2) · react-router 7. Dark theme by
-default; system preference respected; toggle cycles dark → light → system.
+(theme-aware Esri gray-canvas tiles) · Chart.js 4 (react-chartjs-2) · react-router 7.
+Dark theme by default; the system preference infers the starting mode, and the
+top-bar toggle switches between dark and light only.
 
 ---
 
@@ -67,7 +68,7 @@ src/
 ├── components/
 │   ├── AppShell.tsx     # nav + footer chrome
 │   ├── FilterControls.tsx  # every search knob (shared desktop panel / mobile sheet)
-│   ├── MapView.tsx      # Leaflet map, price-pin markers, compound boundary layer
+│   ├── MapView.tsx      # Leaflet map, themed dot markers, compound polygon overlays
 │   ├── PropertyCard.tsx # the card used by rows view
 │   ├── PropertyDrawer.tsx  # detail drawer: gallery, facts, broker listings, financials
 │   ├── chat-blocks.tsx  # chat widgets: vertical carousel, Chart.js, survey, report
@@ -75,6 +76,8 @@ src/
 │   ├── icons.tsx        # inline SVG icon set (no icon dependency)
 │   └── ui.tsx           # spinner, skeleton, badge, theme toggle
 ├── pages/
+│   ├── EgyptBackdrop.tsx # fixed Egypt outline + themed Nile, scroll-driven spark
+│   ├── CompoundLeaderboard.tsx # market leaderboard horizontal bar chart
 │   ├── LandingPage.tsx
 │   ├── BrowsePage.tsx   # map/rows views, toolbar, pagination, sheets
 │   ├── browse-state.ts  # filters ↔ URL sync, debounced search hooks, meta/tree caches

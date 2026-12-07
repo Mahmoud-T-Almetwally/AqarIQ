@@ -672,16 +672,40 @@ function LocationPicker({
 
       {hasSelection && (
         <div className="mt-2 flex flex-wrap gap-1.5">
-          {[...selectedGovernorates, ...selectedCities, ...selectedCompounds].map((s) => (
+          {/* One chip per selected value, tagged with the list it lives in:
+           * the same name can exist as a city AND as a compound (e.g.
+           * "Al Mansoura"), so a chip must only toggle its own list —
+           * toggling all three made removing a city re-add the
+           * same-named compound. */}
+          {selectedGovernorates.map((s) => (
             <button
-              key={s}
+              key={`gov-${s}`}
               type="button"
               className="chip chip-active cursor-pointer"
-              onClick={() => {
-                toggleGovernorate(s);
-                toggleCity(s);
-                toggleCompound(s);
-              }}
+              onClick={() => toggleGovernorate(s)}
+              title="Remove governorate filter"
+            >
+              {s} <IconX size={11} />
+            </button>
+          ))}
+          {selectedCities.map((s) => (
+            <button
+              key={`city-${s}`}
+              type="button"
+              className="chip chip-active cursor-pointer"
+              onClick={() => toggleCity(s)}
+              title="Remove city filter"
+            >
+              {s} <IconX size={11} />
+            </button>
+          ))}
+          {selectedCompounds.map((s) => (
+            <button
+              key={`cmp-${s}`}
+              type="button"
+              className="chip chip-active cursor-pointer"
+              onClick={() => toggleCompound(s)}
+              title="Remove compound filter"
             >
               {s} <IconX size={11} />
             </button>
