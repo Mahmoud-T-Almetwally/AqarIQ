@@ -371,8 +371,18 @@ class ChatSession(Base):
         index=True,
         comment="Hashed caller identity (core/security.py); '' = pre-0006 row",
     )
+    # ``none_as_null=True`` on every *optional* JSONB column: SQLAlchemy's
+    # default (``none_as_null=False``) serializes Python ``None`` to the
+    # JSON literal 'null', which the asyncpg dialect binds as a jsonb
+    # scalar — not SQL NULL. Any constraint or query shaped like
+    # ``col IS NULL OR jsonb_typeof(col) = 'array'`` (see
+    # attached_files_limit below) then rejects the very rows that mean
+    # "no value", and reads like ``jsonb_array_length(col)`` raise on the
+    # scalar. SQL NULL is the intended storage for "absent" on all of
+    # these columns.
     state: Mapped[dict[str, Any] | None] = mapped_column(
-        JSONB, comment="LangGraph state snapshot (criteria, intent, artifacts)"
+        JSONB(none_as_null=True),
+        comment="LangGraph state snapshot (criteria, intent, artifacts)",
     )
 
 
@@ -395,12 +405,12 @@ class ChatMessage(Base):
     role: Mapped[str] = mapped_column(String(16))
     content: Mapped[str] = mapped_column(Text)
     attached_files: Mapped[list[dict[str, Any]] | None] = mapped_column(
-        JSONB,
+        JSONB(none_as_null=True),
         nullable=True,
         comment="Constrained compressed-file lake keys + metadata (max 3 per turn)",
     )
     blocks: Mapped[list[dict[str, Any]] | None] = mapped_column(
-        JSONB,
+        JSONB(none_as_null=True),
         nullable=True,
         comment="Assistant turn's envelope blocks (§5): text/properties/chart/survey/report",
     )
@@ -445,7 +455,9 @@ class ChatReport(Base):
     content: Mapped[str] = mapped_column(Text, comment="Markdown body")
     # Data lineage: which stats/filters the report was generated from —
     # the "based on 42 listings" statement stays auditable.
-    context: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    context: Mapped[dict[str, Any] | None] = mapped_column(
+        JSONB(none_as_null=True), nullable=True
+    )
     # Report generation counter (session-scoped sequence for stable ids).
     version: Mapped[int] = mapped_column(
         SmallInteger, server_default=text("1"), nullable=False

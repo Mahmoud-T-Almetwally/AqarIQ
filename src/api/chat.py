@@ -120,7 +120,10 @@ def _build_graph(
 
 
 def _tool_context(
-    deps: ChatDeps, session_id: str, identity: ChatIdentity
+    deps: ChatDeps,
+    session_id: str,
+    identity: ChatIdentity,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> ToolContext:
     return ToolContext(
         session_factory=deps.session_factory,
@@ -131,7 +134,13 @@ def _tool_context(
         session_id=session_id,
         user_id=identity.user_key,
         device_id=identity.device_key,
-        shared={"query_embedder": deps.query_embedder},
+        shared={
+            "query_embedder": deps.query_embedder,
+            "storage": deps.storage,
+            # The turn's resolved attachment descriptors — the semantic
+            # search tool reads them to embed image attachments inline.
+            "attachments": attachments or [],
+        },
     )
 
 
@@ -164,6 +173,9 @@ def _validate_message_length(message: str, deps: ChatDeps) -> None:
 
 # Local-dev stand-in for the object lake (no S3 configured): keeps the
 # upload flow complete without credentials; never used in production.
+# The value stores the *raw* body so the RAG path can re-read it (the
+# semantic tool reads via ``get_bytes_gz``-shaped keys; the local keys
+# carry no .gz suffix and the reader handles both).
 _LOCAL_UPLOADS: dict[str, dict[str, Any]] = {}
 _LOCAL_UPLOADS_MAX = 1000  # bounded dev-only fallback (L10)
 
@@ -211,6 +223,7 @@ async def _resolve_attachments(
                     "key": f"local://{ticket}{entry['ext']}",
                     "ext": entry["ext"],
                     "size_bytes": entry["size"],
+                    "compressed": False,  # local fallback stores raw bytes
                 }
             )
             continue
@@ -237,6 +250,7 @@ async def _resolve_attachments(
                 "key": key,
                 "ext": "." + ext_from_key,
                 "size_bytes": None,  # HEAD per file: not worth a call
+                "compressed": True,  # lake objects are gzipped (L16)
             }
         )
 
@@ -280,10 +294,20 @@ async def create_session(
         # is stored like any turn (crash-safe ordering, same as
         # send_message: the question persists before the graph runs).
         await deps.limiter.check_and_increment("messages", identity.user_key)
+        attachments = (
+            await _resolve_attachments(
+                deps, identity, payload.attachments, uuid.UUID(session_id)
+            )
+            if payload.attachments
+            else None
+        )
         async with deps.session_factory() as session:
             repo = ChatRepository(session)
             await repo.add_message(
-                uuid.UUID(session_id), role="user", content=payload.message
+                uuid.UUID(session_id),
+                role="user",
+                content=payload.message,
+                attached_files=attachments,
             )
         if payload.stream:
             # L11: the first turn streams like any other. The session
@@ -297,7 +321,7 @@ async def create_session(
                 )
                 async for frame in _turn_stream(
                     deps, session_id, identity, message,
-                    survey_answers=None,
+                    survey_answers=None, attachments=attachments,
                 ):
                     yield frame
 
@@ -311,7 +335,8 @@ async def create_session(
                 },
             )
         envelope = await _run_turn(
-            deps, session_id, identity, payload.message, survey_answers=None
+            deps, session_id, identity, payload.message,
+            survey_answers=None, attachments=attachments,
         )
         return {
             "session": _public_session(created),
@@ -408,7 +433,7 @@ async def send_message(
         return StreamingResponse(
             _turn_stream(
                 deps, str(session_id), identity, payload.message,
-                payload.survey_answers,
+                payload.survey_answers, attachments=attachments,
             ),
             media_type="text/event-stream",
             headers={
@@ -424,6 +449,7 @@ async def send_message(
         identity,
         payload.message,
         survey_answers=payload.survey_answers,
+        attachments=attachments,
     )
     return json.loads(envelope.model_dump_json())
 
@@ -544,10 +570,16 @@ async def upload_attachment(
     else:
         # No lake configured (local dev): a process-local ticket keeps
         # the flow testable end-to-end; the message-time validator
-        # accepts exactly these.
+        # accepts exactly these. The raw body is retained so the RAG
+        # path (semantic_search reading attachment bytes) works
+        # identically with and without the lake.
         if len(_LOCAL_UPLOADS) >= _LOCAL_UPLOADS_MAX:
             _LOCAL_UPLOADS.pop(next(iter(_LOCAL_UPLOADS)))
-        _LOCAL_UPLOADS[ticket] = {"ext": ext, "size": len(body)}
+        _LOCAL_UPLOADS[ticket] = {
+            "ext": ext,
+            "size": len(body),
+            "body": body,
+        }
         key = f"local://{ticket}{ext}"
         stored_size = len(body)
 
@@ -650,10 +682,12 @@ async def _run_turn(
     message: str,
     *,
     survey_answers: dict[str, Any] | None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> ChatEnvelope:
     """Execute one turn without streaming; returns the envelope."""
     return await _execute_turn(
-        deps, session_id, identity, message, survey_answers, on_event=None
+        deps, session_id, identity, message, survey_answers,
+        on_event=None, attachments=attachments,
     )
 
 
@@ -666,12 +700,15 @@ async def _execute_turn(
     *,
     on_event: Callable[[str, dict[str, Any]], Any] | None,
     intent_hint: str | None = None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> ChatEnvelope:
     """The shared turn core: load state → run graph → persist → envelope.
 
     ``on_event`` (the SSE path) receives every event live; the graph
     itself holds the callback, so tool and block events fire the moment
-    they happen.
+    they happen. ``attachments`` are the turn's resolved attachment
+    descriptors (already persisted on the user message row) — they ride
+    the tool context so the semantic-search tool can embed image files.
     """
     started = time.monotonic()
     state = await _load_state(deps, session_id, identity)
@@ -701,7 +738,9 @@ async def _execute_turn(
     await _emit(EVENT_MESSAGE_START, {"session_id": session_id})
 
     graph = _build_graph(deps, identity, on_event=_emit)
-    context = _tool_context(deps, session_id, identity)
+    context = _tool_context(
+        deps, session_id, identity, attachments=attachments
+    )
     turn = await graph.run_turn(
         context, state, message, intent_hint=intent_hint
     )
@@ -749,6 +788,7 @@ async def _turn_stream(
     identity: ChatIdentity,
     message: str,
     survey_answers: dict[str, Any] | None,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> AsyncIterator[str]:
     """The SSE generator: live events as they happen, heartbeats between.
 
@@ -765,7 +805,7 @@ async def _turn_stream(
         try:
             await _execute_turn(
                 deps, session_id, identity, message, survey_answers,
-                on_event=on_event,
+                on_event=on_event, attachments=attachments,
             )
         except REAError as error:
             await queue.put(

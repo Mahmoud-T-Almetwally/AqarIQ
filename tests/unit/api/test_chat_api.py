@@ -622,6 +622,7 @@ class TestUploads:
                 "key": f"chat/user1/{ticket}.png.gz",
                 "ext": ".png",
                 "size_bytes": None,
+                "compressed": True,
             }
         ]
 

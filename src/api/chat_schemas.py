@@ -25,6 +25,14 @@ class CreateSessionRequest(BaseModel):
     # ``stream=false`` returns the complete envelope as JSON (poll-style
     # clients) — the same contract as send_message.
     stream: bool = True
+    # Attachment tickets for the first message (same validation and
+    # per-message cap as SendMessageRequest.attachments — a session's
+    # opening turn can carry files like any other turn).
+    attachments: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_CHAT_ATTACHMENTS,
+        description="Upload ticket ids from POST /chat/uploads",
+    )
 
 
 class SendMessageRequest(BaseModel):

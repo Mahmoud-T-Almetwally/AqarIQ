@@ -154,6 +154,27 @@ Everything specified for the chat surface is now wired:
   validate them (per-message cap, ticket ownership, per-chat cap via
   `count_session_attachments`) and persist resolved lake keys on the
   user turn (`attached_files`), never raw URLs.
+* **Attachment JSONB null fix (2026-12-06)** — the optional JSONB
+  columns (`chat_messages.attached_files`/`blocks`,
+  `chat_sessions.state`, `chat_reports.context`) are declared
+  `JSONB(none_as_null=True)`: without it, SQLAlchemy's asyncpg dialect
+  bound Python `None` as the JSON literal 'null' (a scalar), which the
+  `ck_chat_messages_attached_files_limit` check constraint rejects —
+  every no-attachment message failed with a CheckViolationError. The
+  count query additionally guards `jsonb_typeof(...) = 'array'` against
+  legacy scalar rows.
+* **Attachments reach the RAG path** — the turn's resolved descriptors
+  ride `ToolContext.shared['attachments']`; `semantic_search` reads the
+  files back (lake keys decompressed via `get_bytes_gz`, `local://`
+  dev keys from the process registry), converts PNG/JPEG attachments
+  to downscaled `inline_data` parts, and embeds them with the query
+  text in one `batchEmbedContents` call (image-reference search,
+  formerly a Phase-5 item). PDF/WebP are skipped (the embedding API is
+  PNG/JPEG-only); any read or embed failure degrades to text-only.
+* **Web UI attachment wiring** — the chat composer gained an attach
+  button (paperclip): files are client-checked (type/size/cap),
+  uploaded for tickets, shown as removable chips, and sent as
+  `attachments` on both the first-message and follow-up turns.
 * **First message persisted** — `POST /chat/sessions` with a message
   stores the user turn before the graph runs, exactly like
   `send_message` (crash-safe ordering held on both entrances).
@@ -167,5 +188,6 @@ Everything specified for the chat surface is now wired:
   with the standard 422 envelope.
 
 Remaining Phase-5 items, as planned in Project-Description §9: PDF
-export via WeasyPrint and image-reference semantic search (the
-`embed_query` seam accepts image parts already).
+export via WeasyPrint. (Image-reference semantic search — the
+`embed_query` seam accepting image parts — landed with the attachment
+RAG path above.)

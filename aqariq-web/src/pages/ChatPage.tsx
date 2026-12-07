@@ -18,6 +18,7 @@ import {
   fetchSessionMessages,
   listSessions,
   submitSurvey,
+  uploadAttachment,
 } from "../api/client";
 import { streamTurn } from "../api/stream";
 import type {
@@ -40,24 +41,39 @@ import {
   IconChat,
   IconCheck,
   IconClock,
+  IconPaperclip,
   IconPlus,
   IconSend,
   IconWrench,
   IconX,
-} from "../components/icons";
-import { formatDateTime } from "../lib/format";
+} from "../components/icons";import { formatDateTime } from "../lib/format";
 
 interface Turn {
   role: "user" | "assistant";
   /** user text or assistant blocks */
   content?: string;
   blocks?: ChatBlock[];
+  /** files attached to a user turn (upload tickets already resolved) */
+  attachments?: PendingAttachment[];
   /** tool run trace for this turn */
   tools?: ToolEvent[];
   error?: { code: string; message: string };
   usage?: ChatEnvelope["usage"];
   streaming?: boolean;
 }
+
+/** A file staged for the next message (uploaded → ticket in hand). */
+interface PendingAttachment {
+  ticket: string;
+  name: string;
+  ext: string;
+  sizeBytes: number;
+}
+
+/** Allowed upload types + size bound (mirrors the backend's caps). */
+const ATTACHMENT_ACCEPT = ".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf";
+const ATTACHMENT_MAX_BYTES = 2 * 1024 * 1024;
+const ATTACHMENT_MAX_PER_MESSAGE = 3;
 
 const TOOL_LABELS: Record<string, string> = {
   db_search: "Searching properties",
@@ -80,9 +96,13 @@ export default function ChatPage() {
   const [detailId, setDetailId] = useState<number | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [surveySubmitting, setSurveySubmitting] = useState(false);
+  const [pendingFiles, setPendingFiles] = useState<PendingAttachment[]>([]);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
   const historyLoaded = useRef<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
 
   const messagesLeft = quota?.remaining?.messages?.day;
 
@@ -230,21 +250,82 @@ export default function ChatPage() {
 
   const send = useCallback(async () => {
     const message = input.trim();
-    if (!message || streaming) return;
+    if ((!message && pendingFiles.length === 0) || streaming) return;
+    // The backend requires non-empty message text; with only files
+    // staged, send a short default line so the turn is valid.
+    const text = message || (pendingFiles.length > 0 ? "What do you make of these files?" : "");
+    if (!text) return;
+    const tickets = pendingFiles.map((f) => f.ticket);
     setInput("");
+    setPendingFiles([]);
+    setUploadError(null);
 
     if (sessionId) {
-      await runStream(`/api/v1/chat/sessions/${sessionId}/messages`, { message, stream: true }, {
-        role: "user",
-        content: message,
-      });
+      await runStream(
+        `/api/v1/chat/sessions/${sessionId}/messages`,
+        { message: text, stream: true, attachments: tickets },
+        { role: "user", content: text, attachments: pendingFiles },
+      );
     } else {
-      await runStream("/api/v1/chat/sessions", { message, stream: true }, {
-        role: "user",
-        content: message,
-      });
+      await runStream(
+        "/api/v1/chat/sessions",
+        { message: text, stream: true, attachments: tickets },
+        { role: "user", content: text, attachments: pendingFiles },
+      );
     }
-  }, [input, streaming, sessionId, runStream]);
+  }, [input, streaming, sessionId, runStream, pendingFiles]);
+
+  /** Stage files: client-side type/size/cap checks, then upload each. */
+  const stageFiles = useCallback(
+    async (files: FileList | null) => {
+      if (!files || files.length === 0) return;
+      setUploadError(null);
+      const accepted: PendingAttachment[] = [];
+      for (const file of Array.from(files)) {
+        if (pendingFiles.length + accepted.length >= ATTACHMENT_MAX_PER_MESSAGE) {
+          setUploadError(`At most ${ATTACHMENT_MAX_PER_MESSAGE} files per message.`);
+          break;
+        }
+        const ext = `.${(file.name.split(".").pop() ?? "").toLowerCase()}`;
+        if (![".jpg", ".jpeg", ".png", ".webp", ".pdf"].includes(ext)) {
+          setUploadError(`"${file.name}" — unsupported type (JPG, PNG, WebP, PDF only).`);
+          continue;
+        }
+        if (file.size > ATTACHMENT_MAX_BYTES) {
+          setUploadError(`"${file.name}" — over the 2 MiB limit.`);
+          continue;
+        }
+        setUploading(true);
+        try {
+          const res = await uploadAttachment(file);
+          accepted.push({
+            ticket: res.ticket,
+            name: file.name,
+            ext: res.ext,
+            sizeBytes: res.size_bytes,
+          });
+        } catch (err) {
+          const msg =
+            err instanceof Error && err.message
+              ? err.message
+              : `Could not upload "${file.name}".`;
+          setUploadError(msg);
+        } finally {
+          setUploading(false);
+        }
+      }
+      if (accepted.length > 0) {
+        setPendingFiles((prev) => [...prev, ...accepted].slice(0, ATTACHMENT_MAX_PER_MESSAGE));
+        refreshQuota();
+      }
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    },
+    [pendingFiles, refreshQuota],
+  );
+
+  const removePendingFile = useCallback((ticket: string) => {
+    setPendingFiles((prev) => prev.filter((f) => f.ticket !== ticket));
+  }, []);
 
   const submitSurveyAnswers = useCallback(
     async (answers: Record<string, unknown>) => {
@@ -312,7 +393,8 @@ export default function ChatPage() {
   }, []);
 
   const quotaExhausted = messagesLeft !== undefined && messagesLeft <= 0;
-  const sendDisabled = streaming || quotaExhausted || !input.trim();
+  const sendDisabled =
+    streaming || quotaExhausted || (!input.trim() && pendingFiles.length === 0);
 
   const pendingSurvey = useMemo(() => {
     if (!surveyOpen) return null;
@@ -470,6 +552,25 @@ export default function ChatPage() {
               </p>
             )}
             <div className="flex items-end gap-2">
+              <input
+                ref={fileInputRef}
+                type="file"
+                multiple
+                accept={ATTACHMENT_ACCEPT}
+                className="hidden"
+                onChange={(e) => void stageFiles(e.target.files)}
+                aria-label="Attach files"
+              />
+              <button
+                type="button"
+                className="btn-ghost h-11 w-11 shrink-0 !p-0"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={streaming || uploading || pendingFiles.length >= ATTACHMENT_MAX_PER_MESSAGE}
+                title="Attach files (JPG, PNG, WebP, PDF — up to 3)"
+                aria-label="Attach files"
+              >
+                <IconPaperclip size={16} />
+              </button>
               <textarea
                 className="input max-h-36 min-h-11 flex-1 resize-y"
                 placeholder={
@@ -500,6 +601,36 @@ export default function ChatPage() {
                 </button>
               )}
             </div>
+            {(pendingFiles.length > 0 || uploadError) && (
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                {pendingFiles.map((f) => (
+                  <span
+                    key={f.ticket}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2.5 py-1 text-[11px] text-muted"
+                    title={`${f.name} (${(f.sizeBytes / 1024).toFixed(0)} KB)`}
+                  >
+                    <span className="uppercase text-faint">{f.ext.replace(".", "")}</span>
+                    <span className="max-w-40 truncate">{f.name}</span>
+                    <button
+                      type="button"
+                      className="text-faint hover:text-ink"
+                      onClick={() => removePendingFile(f.ticket)}
+                      aria-label={`Remove ${f.name}`}
+                    >
+                      <IconX size={11} />
+                    </button>
+                  </span>
+                ))}
+                {uploading && (
+                  <span className="text-[11px] text-faint aq-pulse">Uploading…</span>
+                )}
+                {uploadError && (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-500">
+                    <IconAlert size={11} /> {uploadError}
+                  </span>
+                )}
+              </div>
+            )}
             <p className="mt-1.5 flex items-center justify-between text-[11px] text-faint">
               <span>Enter to send · Shift+Enter for a new line</span>
               {messagesLeft !== undefined && (
@@ -583,7 +714,21 @@ function TurnBubble({
 }) {
   if (turn.role === "user") {
     return (
-      <div className="mb-4 flex justify-end">
+      <div className="mb-4 flex flex-col items-end gap-1.5">
+        {turn.attachments && turn.attachments.length > 0 && (
+          <div className="flex flex-wrap justify-end gap-1.5">
+            {turn.attachments.map((f) => (
+              <span
+                key={f.ticket}
+                className="inline-flex max-w-56 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 py-1 text-[11px] text-muted"
+                title={`${f.name} (${(f.sizeBytes / 1024).toFixed(0)} KB)`}
+              >
+                <IconPaperclip size={11} className="text-faint" />
+                <span className="max-w-40 truncate">{f.name}</span>
+              </span>
+            ))}
+          </div>
+        )}
         <div className="max-w-[85%] rounded-2xl rounded-br-md bg-accent px-4 py-2.5 text-sm text-accent-contrast">
           {turn.content}
         </div>

@@ -175,6 +175,12 @@ class ChatRepository:
         Counts the array lengths of every ``attached_files`` JSONB in
         one aggregate read — cheaper than loading messages, and correct
         even when several turns each attach a file.
+
+        The ``jsonb_typeof`` guard is belt-and-braces: rows written by
+        older builds may carry a JSON 'null' scalar (asyncpg's
+        none_as_null=False serialization) instead of SQL NULL, and
+        ``jsonb_array_length`` raises on a scalar — one legacy row would
+        otherwise break the per-chat cap for the whole session.
         """
         try:
             row = await self._session.execute(
@@ -190,6 +196,7 @@ class ChatRepository:
                 ).where(
                     ChatMessage.session_id == session_id,
                     ChatMessage.attached_files.isnot(None),
+                    func.jsonb_typeof(ChatMessage.attached_files) == "array",
                 )
             )
             return int(row.scalar() or 0)
