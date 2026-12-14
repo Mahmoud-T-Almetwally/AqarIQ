@@ -1,41 +1,34 @@
-"""report_gen — the market report tool (§4 Layer 2, deep synthesis).
+"""report_gen — the multi-turn market report tool (§4 Layer 2, deep synthesis).
 
-The expensive tool: long-form analysis on the ``deep_synthesis`` chain
-(the 20-RPD-per-key flagship budgets exist exactly for this job,
-Agent-LLM.md §4), which is why report *generation* carries the tightest
-per-user daily cap (``rate_limit_reports_per_day``).
+The report is a **conversation**, not a one-shot call (the agent-loop
+spec): the first turn of the tool is always a *questionnaire*, and the
+data queries + chart generation happen intrinsically within the tool —
+there is no separate data-query tool to chain.
 
-The rewrite delivers the graph spec literally: the report is a
-``.md`` **file** whose data queries and chart generation happen
-*within the file*. Pipeline per request:
+Turn structure (the state machine the graph drives):
 
-1. **Gather** — run the data queries for the session's criteria:
-   the ``avg_price_per_m2`` market-stats series, price statistics over
-   the filter set, the price distribution and the total match count
-   (all precomputed, Redis-cached reads; stats-first, never ad-hoc
-   ``GROUP BY``).
-2. **Charts** — build the Chart.js configs from those datasets with the
-   chart tool's registry (a trend line, a price-band bar; pure
-   builders, no LLM).
-3. **Write** — one ``deep_synthesis`` call writes the Markdown narrative
-   with the real data as its only citable source. The prompt allows
-   *markers* — ``{{chart:trend}}``, ``{{chart:bands}}``,
-   ``{{table:price_stats}}``, ``{{table:summary}}`` — the writer places
-   where a chart or table belongs.
-4. **Assemble** — the tool replaces every marker with the real artifact:
-   a fenced ```` ```chart ```` block carrying the Chart.js JSON (the
-   file is self-contained: open it anywhere, the chart data rides
-   inside), or a markdown table of the queried numbers. Markers the
-   writer did not use land in a "Data appendix" section so the file
-   always carries the full evidence.
-5. **Persist** — store in ``chat_reports`` (migration 0006) so the
-   download is quota-checked, repeatable and survives restarts; a
-   report is referenced by id, not regenerated per click.
+1. **Questionnaire turn** — the model chooses *which* filter columns to
+   ask about (from the valid, filterable column list), but the **values
+   are produced programmatically** from the database (facet counts,
+   the locations tree) or the canonical vocabularies — never by the
+   LLM. The user picks values; the answers fold into the session
+   criteria and the graph resumes.
+2. **Generate turn** — the tool performs its own market-stats search
+   (the month × avg_price_per_m2 series), computes the price
+   distribution (price_band × count) and price statistics over the
+   filter set, builds the Chart.js configs for the file, then one
+   ``deep_synthesis`` call writes the Markdown narrative around
+   ``{{chart:trend}}`` / ``{{chart:bands}}`` / ``{{table:*}}`` markers
+   the assembler replaces with the real artifacts.
+3. **Edit turns** — a later report request with a report already in
+   the session regenerates directly (criteria updates from the
+   conversation narrow it), skipping the questionnaire: the multi-turn
+   tool's refinement path.
 
-The tool returns the report block payload (markdown + report id) plus
-the chart configs (``charts``) — the graph streams those as live chart
-blocks ahead of the report block, so the browser renders interactive
-charts while the downloaded ``.md`` keeps its embedded copies.
+The expensive part (deep synthesis) carries the tightest per-user
+daily cap (``rate_limit_reports_per_day``); the graph's quota gate is
+consulted only on *generate* turns — the questionnaire turn costs no
+report budget.
 """
 
 from __future__ import annotations
@@ -46,7 +39,11 @@ from datetime import datetime, timezone
 from typing import Any
 from collections.abc import Mapping
 
-from src.agent.prompts import build_report_messages
+from src.agent.blocks import SurveyBlock, SurveyQuestion
+from src.agent.prompts import (
+    build_report_messages,
+    build_report_questionnaire_messages,
+)
 from src.agent.state import AgentState
 from src.agent.tools.base import ToolContext, register_tool
 from src.core.exceptions import LLMError
@@ -70,79 +67,373 @@ _ALL_MARKERS = tuple(
 )
 _MARKER_RE = re.compile(r"\{\{\s*(chart|table):(\w+)\s*\}\}")
 
+PHASE_QUESTIONNAIRE = "questionnaire"
+PHASE_GENERATE = "generate"
 
-def build_data_context(
-    stats_result: Mapping[str, Any] | None,
-    price_stats: Mapping[str, Any] | None,
-    total_matches: int | None,
+
+# ---------------------------------------------------------------------------
+# The questionnaire: the model picks columns, the values are programmatic
+# ---------------------------------------------------------------------------
+
+#: The filterable columns the questionnaire may ask about. Keys are the
+#: question ids; each maps to a programmatic question builder below.
+QUESTIONNAIRE_COLUMNS: tuple[str, ...] = (
+    "location", "property_type", "price_range", "bedrooms", "size",
+    "finishing", "delivery_year", "resale", "payment_scheme",
+)
+
+#: Which criteria slot(s) each questionnaire column answers — the
+#: skip-if-known rule and the answer mapping both use it.
+_COLUMN_SLOTS: dict[str, tuple[str, ...]] = {
+    "location": ("compounds", "cities", "governorates"),
+    "property_type": ("property_types",),
+    "price_range": ("budget_min_egp", "budget_max_egp"),
+    "bedrooms": ("bedrooms_min", "bedrooms_max"),
+    "size": ("size_min_m2", "size_max_m2"),
+    "finishing": ("finishing",),
+    "delivery_year": ("delivery_year_min", "delivery_year_max"),
+    "resale": ("resale",),
+    "payment_scheme": ("payment_scheme",),
+}
+
+#: The price-range options (labels are UI copy; the bounds are the
+#: programmatic answer mapping — the LLM never invents values).
+_PRICE_RANGE_OPTIONS: tuple[tuple[str, int, int | None], ...] = (
+    ("Under 1M EGP", 0, 1_000_000),
+    ("1M – 2.5M EGP", 1_000_000, 2_500_000),
+    ("2.5M – 5M EGP", 2_500_000, 5_000_000),
+    ("5M – 10M EGP", 5_000_000, 10_000_000),
+    ("10M – 20M EGP", 10_000_000, 20_000_000),
+    ("20M – 50M EGP", 20_000_000, 50_000_000),
+    ("50M+ EGP", 50_000_000, None),
+)
+
+# Static option floors (used when no database is configured).
+_TYPE_FLOOR = (
+    "apartment", "villa", "townhouse", "twin_house", "duplex",
+    "penthouse", "studio", "chalet",
+)
+_FINISHING_FLOOR = (
+    "finished", "semi_finished", "core_and_shell", "finished_furnished",
+    "finished_ultra",
+)
+_LOCATION_FLOOR = (
+    "New Cairo", "Sheikh Zayed", "North Coast", "6th October", "Maadi",
+    "Mostakbal City", "Palm Hills", "Madinty",
+)
+
+# Slider bounds for numeric questions (the widget parameters).
+_BEDROOMS_SLIDER: dict[str, Any] = {"min_value": 1, "max_value": 10, "step": 1, "unit": "rooms"}
+_SIZE_SLIDER: dict[str, Any] = {"min_value": 50, "max_value": 600, "step": 10, "unit": "m²"}
+_DELIVERY_SLIDER: dict[str, Any] = {"min_value": 2024, "max_value": 2032, "step": 1, "unit": "year"}
+
+_questionnaire_seq = 0
+
+
+def _questionnaire_id() -> str:
+    global _questionnaire_seq
+    _questionnaire_seq += 1
+    return f"rq_{_questionnaire_seq}"
+
+
+async def _facet_options(
+    context: ToolContext, facet: str, *, limit: int = 8
+) -> list[str]:
+    """Live option values from the database (facet counts), one bounded
+    read — the questionnaire's values are programmatic by construction."""
+    if context.session_factory is None:
+        return []
+    try:
+        from src.db.repositories.properties import PropertiesRepository
+        from src.db.search import PropertySearchFilters
+
+        async with context.session_factory() as session:
+            repo = PropertiesRepository(
+                session, redis=context.redis,
+                cache_version=context.cache_version,
+            )
+            facets = await repo.facets(PropertySearchFilters())
+    except Exception as error:  # noqa: BLE001 - options degrade to floors
+        logger.warning("report.questionnaire_facets_failed", error=str(error))
+        return []
+    return [
+        str(value)
+        for value, _count in (facets.get(facet) or [])[:limit]
+        if value
+    ]
+
+
+async def _question_for(
+    context: ToolContext, column: str, language: str
+) -> SurveyQuestion | None:
+    """One questionnaire column → its question, values programmatic."""
+    label = _QUESTION_LABELS.get(column)
+    if label is None:
+        return None
+    if language == "ar":
+        label = _ARABIC_LABELS.get(column, label)
+
+    if column == "location":
+        options = await _facet_options(context, "city")
+        compounds = await _facet_options(context, "compound", limit=6)
+        options = options + [c for c in compounds if c not in options]
+        return SurveyQuestion(
+            key="location",
+            kind="select",
+            label=label,
+            options=(options or list(_LOCATION_FLOOR))[:12],
+        )
+    if column == "property_type":
+        options = await _facet_options(context, "property_type")
+        return SurveyQuestion(
+            key="property_type",
+            kind="select",
+            label=label,
+            options=options or list(_TYPE_FLOOR),
+        )
+    if column == "price_range":
+        return SurveyQuestion(
+            key="price_range",
+            kind="select",
+            label=label,
+            options=[label_ for label_, _, _ in _PRICE_RANGE_OPTIONS],
+        )
+    if column == "bedrooms":
+        return SurveyQuestion(
+            key="bedrooms_min", kind="slider", label=label, **_BEDROOMS_SLIDER
+        )
+    if column == "size":
+        return SurveyQuestion(
+            key="size_max_m2", kind="slider", label=label, **_SIZE_SLIDER
+        )
+    if column == "delivery_year":
+        return SurveyQuestion(
+            key="delivery_year_min",
+            kind="slider",
+            label=label,
+            **_DELIVERY_SLIDER,
+        )
+    if column == "finishing":
+        options = await _facet_options(context, "finishing")
+        return SurveyQuestion(
+            key="finishing",
+            kind="select",
+            label=label,
+            options=options or list(_FINISHING_FLOOR),
+        )
+    if column == "resale":
+        return SurveyQuestion(
+            key="resale",
+            kind="select",
+            label=label,
+            options=["primary", "resale"],
+        )
+    if column == "payment_scheme":
+        return SurveyQuestion(
+            key="payment_scheme",
+            kind="select",
+            label=label,
+            options=["cash", "installments", "cash_or_installments"],
+        )
+    return None
+
+
+_QUESTION_LABELS = {
+    "location": "Which areas should the report cover?",
+    "property_type": "Which property type(s)?",
+    "price_range": "What price range?",
+    "bedrooms": "How many bedrooms?",
+    "size": "Maximum size?",
+    "finishing": "Finishing level?",
+    "delivery_year": "Delivery year?",
+    "resale": "Primary market or resale?",
+    "payment_scheme": "Payment scheme?",
+}
+
+_ARABIC_LABELS = {
+    "location": "المناطق اللي يغطيها التقرير؟",
+    "property_type": "نوع العقار؟",
+    "price_range": "نطاق السعر؟",
+    "bedrooms": "عدد غرف النوم؟",
+    "size": "أقصي مساحة؟",
+    "finishing": "مستوى التشطيب؟",
+    "delivery_year": "سنة التسليم؟",
+    "resale": "سوق أول ولا ريسيل؟",
+    "payment_scheme": "طريقة السداد؟",
+}
+
+_ARABIC_PROMPT = (
+    "عشان أجهّز تقرير سوق مظبوط على احتياجك، اختار من دول الأول:"
+)
+_ENGLISH_PROMPT = "To tailor the report, pick a few filters first:"
+
+
+async def build_report_questionnaire(
+    context: ToolContext,
+    state: AgentState,
+    message: str,
     *,
-    bands: Mapping[str, Any] | None = None,
-) -> str:
-    """Compact JSON data context for the report prompt (bounded)."""
-    context: dict[str, Any] = {}
-    if stats_result:
-        context["market_stats"] = {
-            "title": stats_result.get("title"),
-            "series": stats_result.get("summary") or [],
-            "latest_snapshot": stats_result.get("summary_rows") or [],
-        }
-    if price_stats:
-        context["price_statistics"] = {
-            k: v for k, v in price_stats.items() if v is not None
-        }
-    if bands:
-        context["price_distribution"] = dict(bands)
-    if total_matches is not None:
-        context["matching_properties"] = total_matches
-    return json.dumps(context, ensure_ascii=False, default=str)[:8000]
+    max_questions: int,
+) -> SurveyBlock:
+    """Design the report questionnaire.
+
+    The *columns* are the model's choice (one ``utility_json`` call:
+    which filters matter for this request, skipping known criteria);
+    every option *value* is produced programmatically — DB facets,
+    vocabularies or fixed bounds. A failed/absent model call falls to
+    the deterministic floor (location, type, price range).
+    """
+    from src.agent.tools.survey_gen import detect_language
+
+    language = detect_language(message)
+    known = state.criteria.coverage_fields()
+    chosen: list[str] = []
+
+    if context.pool is not None:
+        try:
+            response = await context.pool.chat(
+                build_report_questionnaire_messages(
+                    message,
+                    known_criteria=known,
+                    columns=list(QUESTIONNAIRE_COLUMNS),
+                    max_questions=max_questions,
+                ),
+                task="utility_json",
+                temperature=0.0,
+                response_json=True,
+                max_tokens=300,
+                session_id=context.session_id,
+                user_id=context.user_id,
+            )
+            data = response.json()
+            if isinstance(data, dict):
+                chosen = [
+                    str(c) for c in (data.get("columns") or [])
+                    if isinstance(c, str) and c in QUESTIONNAIRE_COLUMNS
+                ]
+        except LLMError as error:
+            logger.warning(
+                "report.questionnaire_llm_floor", error_code=error.code
+            )
+        except Exception:  # noqa: BLE001 - bad JSON → floor
+            logger.warning("report.questionnaire_bad_json")
+
+    # Skip columns the criteria already answer; the floor questions fill
+    # any remaining budget.
+    chosen = [
+        c for c in chosen
+        if not any(state.criteria.model_dump().get(s) for s in _COLUMN_SLOTS[c])
+    ]
+    for fallback in ("location", "property_type", "price_range"):
+        if len(chosen) >= max_questions:
+            break
+        if fallback not in chosen and not any(
+            state.criteria.model_dump().get(s) for s in _COLUMN_SLOTS[fallback]
+        ):
+            chosen.append(fallback)
+
+    questions: list[SurveyQuestion] = []
+    for column in chosen[:max_questions]:
+        question = await _question_for(context, column, language)
+        if question is not None:
+            questions.append(question)
+    if not questions:
+        # Absolute floor: the price range is always askable.
+        question = await _question_for(context, "price_range", language)
+        assert question is not None
+        questions.append(question)
+
+    prompt = _ARABIC_PROMPT if language == "ar" else _ENGLISH_PROMPT
+    return SurveyBlock(
+        id=_questionnaire_id(),
+        prompt=prompt,
+        questions=questions,
+    )
+
+
+def apply_report_answers(
+    state: AgentState, answers: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Fold questionnaire answers into the criteria — programmatically.
+
+    Questionnaire keys map to criteria slots here (``location`` splits
+    into cities/compounds by the known-city rule, ``property_type`` →
+    ``property_types``, ``price_range`` labels map to their budget
+    bounds — the mapping table is code, not model output). Returns the
+    sanitized updates (for the caller's history/telemetry)."""
+    from src.agent.intent import _sanitize_model_criteria
+    from src.agent.tools.filters import _KNOWN_CITY_WORDS
+
+    mapped: dict[str, Any] = {}
+    for key, value in dict(answers).items():
+        if key == "price_range" and isinstance(value, str):
+            for label, low, high in _PRICE_RANGE_OPTIONS:
+                if value.strip().lower() == label.lower():
+                    mapped["budget_min_egp"] = low
+                    if high is not None:
+                        mapped["budget_max_egp"] = high
+                    break
+            else:
+                logger.warning(
+                    "report.questionnaire_bad_price_range", value=value
+                )
+        elif key == "location":
+            words = (
+                [w for w in value if isinstance(w, str)]
+                if isinstance(value, list)
+                else [str(value)]
+            )
+            for word in words:
+                slot = "cities" if word in _KNOWN_CITY_WORDS else "compounds"
+                merged = list(mapped.get(slot) or [])
+                if word not in merged:
+                    merged.append(word)
+                mapped[slot] = merged
+        elif key == "property_type":
+            types = value if isinstance(value, list) else [value]
+            mapped["property_types"] = types
+        else:
+            mapped[key] = value
+    updates = _sanitize_model_criteria(mapped)
+    state.criteria.merge(updates)
+    return updates
+
+
+def has_report_artifact(state: AgentState) -> bool:
+    """Whether this session already generated a report (the edit path)."""
+    return any(
+        isinstance(block, dict) and block.get("type") == "report"
+        for block in state.artifacts
+    )
+
+
+# ---------------------------------------------------------------------------
+# Data gathering (intrinsic queries) & the file pipeline
+# ---------------------------------------------------------------------------
 
 
 async def gather_report_data(
     context: ToolContext, state: AgentState
 ) -> dict[str, Any]:
-    """Stats-first data gathering for the report (no ad-hoc SQL).
+    """Stats-first data gathering for the report — the tool performs
+    its own queries through the shared engine (no data-query tool)."""
+    from src.agent.tools.filters import parse_filters
+    from src.agent.tools.queries import run_query
 
-    Returns the pieces the report needs: the stats query result (title,
-    series, summary), price statistics over the filter set, the price
-    distribution and the total match count. Reuses a same-turn
-    ``data_query``/``stats_search`` result when one exists.
-    """
-    from src.agent.tools.data_query import data_query
-    from src.agent.tools.db_search import build_filters
-    from src.db.repositories.properties import PropertiesRepository
+    filters = parse_filters({}, base=state.criteria).filters
 
-    stats_result: Mapping[str, Any] | None = context.shared.get("last_stats")
-    if stats_result is None:
-        query = await data_query(context, state, {"query": {"metric": "avg_price_per_m2"}})
-        stats_result = {
-            "title": query.get("title"),
-            "series": (
-                [
-                    {
-                        "location": {"compound": s.get("label")},
-                        "property_type": "all",
-                        "points": [
-                            {"stat_month": m, "avg_price_per_m2": v * 1000}
-                            for m, v in zip(
-                                query["dataset"].get("labels") or [],
-                                (s.get("data") or []),
-                            )
-                        ],
-                    }
-                    for s in query["dataset"].get("series") or []
-                ]
-            ),
-            "summary": query.get("summary"),
-            "summary_rows": [],
-        }
-        if not stats_result.get("summary"):
-            stats_result = None if not stats_result["series"] else stats_result
+    trend = await run_query(
+        context, state, {"x": "month", "y": "avg_price_per_m2", "filters": filters}
+    )
+    bands = await run_query(
+        context, state, {"x": "price_band", "y": "count", "filters": filters}
+    )
 
-    price_stats: Mapping[str, Any] | None = None
-    bands: Mapping[str, Any] | None = None
-    total: int | None = context.shared.get("last_total")
-    if context.session_factory is not None:
-        filters = build_filters(state.criteria.model_dump())
+    price_stats: dict[str, Any] | None = None
+    total: int | None = None
+    if context.session_factory is not None and filters is not None:
+        from src.db.repositories.properties import PropertiesRepository
+
         async with context.session_factory() as session:
             repo = PropertiesRepository(
                 session,
@@ -150,19 +441,46 @@ async def gather_report_data(
                 cache_version=context.cache_version,
             )
             price_stats = await repo.price_stats(filters)
-            if total is None:
-                total = await repo.count(filters)
-        bands_result = await data_query(
-            context, state, {"query": {"metric": "price_bands"}}
-        )
-        bands = (bands_result.get("summary") or {}).get("bands")
+            total = await repo.count(filters)
 
     return {
-        "stats": stats_result,
+        "trend": None if trend.get("empty") else trend,
+        "bands": None if bands.get("empty") else bands,
         "price_stats": price_stats,
-        "bands": bands,
         "total": total,
+        "filters": (
+            filters.model_dump(mode="json", exclude_defaults=True)
+            if filters is not None
+            else {}
+        ),
     }
+
+
+def build_data_context(data: Mapping[str, Any]) -> str:
+    """Compact JSON data context for the report prompt (bounded)."""
+    context: dict[str, Any] = {}
+    trend = data.get("trend")
+    if isinstance(trend, Mapping):
+        context["market_stats"] = {
+            "title": trend.get("title"),
+            "months": trend.get("labels"),
+            "series": trend.get("summary", {}).get("series"),
+        }
+    bands = data.get("bands")
+    if isinstance(bands, Mapping):
+        context["price_distribution"] = (
+            bands.get("summary", {}).get("by_price_band") or {}
+        )
+    price_stats = data.get("price_stats")
+    if isinstance(price_stats, Mapping):
+        context["price_statistics"] = {
+            k: v for k, v in price_stats.items() if v is not None
+        }
+    if data.get("total") is not None:
+        context["matching_properties"] = data.get("total")
+    if data.get("filters"):
+        context["filters"] = data.get("filters")
+    return json.dumps(context, ensure_ascii=False, default=str)[:8000]
 
 
 async def generate_report_markdown(
@@ -220,63 +538,31 @@ def build_report_charts(
 ) -> dict[str, dict[str, Any]]:
     """The report's chart configs, keyed by marker name.
 
-    Pure chart-tool builders over the gathered datasets: ``trend`` (the
-    avg EGP/m² line) and ``bands`` (the price distribution bar). Charts
-    the data cannot support are simply absent — the writer's marker then
+    Built from the tool's own query datasets: ``trend`` (the avg
+    EGP/m² line) and ``bands`` (the price distribution bar). A dataset
+    that came back empty is simply absent — the writer's marker then
     lands in the appendix only if the artifact exists.
     """
-    from src.agent.tools.chart_gen import (
-        line_chart_config,
-    )
+    from src.agent.tools.chart_gen import bar_chart_config, line_chart_config
 
     charts: dict[str, dict[str, Any]] = {}
-    stats_result = data.get("stats")
-    if isinstance(stats_result, Mapping):
-        series = stats_result.get("series") or []
-        month_keys: list[str] = []
-        for entry in series:
-            for point in entry.get("points") or []:
-                month = point.get("stat_month")
-                if month and month not in month_keys:
-                    month_keys.append(month)
-        month_keys.sort()
-        if month_keys:
-            datasets: list[dict[str, Any]] = []
-            for entry in series:
-                location = entry.get("location") or {}
-                name = (
-                    location.get("compound")
-                    or location.get("city")
-                    or location.get("governorate")
-                    or "Market"
-                )
-                ptype = entry.get("property_type")
-                label = f"{name} · {ptype}" if ptype and ptype != "all" else name
-                by_month = {
-                    p.get("stat_month"): p.get("avg_price_per_m2")
-                    for p in entry.get("points") or []
-                }
-                values: list[float | None] = []
-                for month in month_keys:
-                    raw = by_month.get(month)
-                    try:
-                        values.append(round(float(raw) / 1000, 2) if raw else None)
-                    except (TypeError, ValueError):
-                        values.append(None)
-                datasets.append({"label": label, "data": values})
-            title = str(stats_result.get("title") or "Avg EGP/m²")
-            config = line_chart_config(title, month_keys, datasets)
-            charts["trend"] = {"title": title, "config": config}
+    trend = data.get("trend")
+    if isinstance(trend, Mapping) and trend.get("series"):
+        title = str(trend.get("title") or "Avg EGP/m²")
+        config = line_chart_config(
+            title,
+            [str(m) for m in trend.get("labels") or []],
+            list(trend.get("series") or []),
+        )
+        charts["trend"] = {"title": title, "config": config}
 
     bands = data.get("bands")
-    if isinstance(bands, Mapping) and bands:
-        from src.agent.tools.chart_gen import bar_chart_config
-
-        labels = [str(k) for k in bands]
-        band_values: list[float] = [
+    if isinstance(bands, Mapping) and bands.get("series"):
+        labels = [str(label) for label in bands.get("labels") or []]
+        values = [
             float(v)
-            for v in bands.values()
-            if isinstance(v, (int, float))
+            for v in ((bands.get("series") or [{}])[0].get("data") or [])
+            if v is not None
         ]
         total = data.get("total")
         title = (
@@ -284,7 +570,7 @@ def build_report_charts(
             if total is not None
             else "Price distribution"
         )
-        config = bar_chart_config(title, labels, band_values)
+        config = bar_chart_config(title, labels, values)
         charts["bands"] = {"title": title, "config": config}
     return charts
 
@@ -317,49 +603,15 @@ def build_report_tables(
         ]
         if rows:
             tables["price_stats"] = _md_table(rows, ["Metric", "Value"])
-    stats_result = data.get("stats")
-    if isinstance(stats_result, Mapping):
-        summary_rows = stats_result.get("summary_rows") or []
-        if summary_rows:
-            rows = [
-                [
-                    row.get("location"),
-                    row.get("property_type"),
-                    row.get("stat_month"),
-                    row.get("avg_price_per_m2"),
-                    row.get("listing_count"),
-                ]
-                for row in summary_rows
-                if isinstance(row, Mapping)
-            ]
-            if rows:
-                tables["summary"] = _md_table(
-                    rows,
-                    ["Area", "Type", "Month", "Avg EGP/m²", "Listings"],
-                )
-        elif isinstance(stats_result.get("summary"), list):
-            # Fallback: the compact per-series summary.
-            rows = []
-            for entry in stats_result["summary"]:
-                if not isinstance(entry, Mapping):
-                    continue
-                points = entry.get("points") or []
-                if points:
-                    latest = points[-1]
-                    rows.append(
-                        [
-                            entry.get("location"),
-                            entry.get("property_type"),
-                            latest.get("month"),
-                            latest.get("avg_price_per_m2"),
-                            latest.get("listing_count"),
-                        ]
-                    )
-            if rows:
-                tables["summary"] = _md_table(
-                    rows,
-                    ["Area", "Type", "Month", "Avg EGP/m²", "Listings"],
-                )
+
+    bands = data.get("bands")
+    if isinstance(bands, Mapping):
+        by_band = (bands.get("summary") or {}).get("by_price_band") or {}
+        if isinstance(by_band, Mapping) and by_band:
+            rows = [[band, count] for band, count in by_band.items()]
+            tables["summary"] = _md_table(
+                rows, ["Price band", "Properties"]
+            )
     return tables
 
 
@@ -459,22 +711,46 @@ async def persist_report(
         )
 
 
+# ---------------------------------------------------------------------------
+# The tool
+# ---------------------------------------------------------------------------
+
+
 @register_tool(TOOL_NAME)
 async def report_gen(
     context: ToolContext, state: AgentState, arguments: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Generate + persist the market report for the session's criteria.
+    """One leg of the multi-turn report flow.
 
-    The returned payload carries the ``.md`` file's markdown (charts and
-    tables embedded), the chart configs (the graph streams them as live
+    ``arguments``: ``message`` (the user's request), ``phase``
+    (``"questionnaire"`` — the default — or ``"generate"``). The
+    questionnaire turn returns the survey block the graph parks in
+    the state; the generate turn returns the ``.md`` file's markdown
+    with charts/tables embedded, the chart configs (streamed as live
     chart blocks), and the persisted report id.
     """
     user_message = str(arguments.get("message", ""))
+    phase = str(arguments.get("phase") or PHASE_QUESTIONNAIRE)
+
+    if phase != PHASE_GENERATE:
+        survey = await build_report_questionnaire(
+            context,
+            state,
+            user_message,
+            max_questions=int(
+                getattr(
+                    context.settings, "agent_survey_max_questions", 4
+                )
+            ),
+        )
+        return {
+            "tool": TOOL_NAME,
+            "phase": PHASE_QUESTIONNAIRE,
+            "survey": survey.model_dump(),
+        }
+
     data = await gather_report_data(context, state)
-    data_context = build_data_context(
-        data.get("stats"), data.get("price_stats"), data.get("total"),
-        bands=data.get("bands"),
-    )
+    data_context = build_data_context(data)
     markdown, model, provider = await generate_report_markdown(
         context, user_message, data_context
     )
@@ -496,6 +772,7 @@ async def report_gen(
     )
     result = {
         "tool": TOOL_NAME,
+        "phase": PHASE_GENERATE,
         "report_id": report_id,
         "title": title,
         "md": assembled,
@@ -505,6 +782,7 @@ async def report_gen(
             {"title": str(chart.get("title")), "config": chart.get("config")}
             for chart in charts.values()
         ],
+        "filters": data.get("filters"),
         "model": model,
         "provider": provider,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -515,13 +793,19 @@ async def report_gen(
 
 
 __all__ = [
+    "PHASE_GENERATE",
+    "PHASE_QUESTIONNAIRE",
+    "QUESTIONNAIRE_COLUMNS",
     "TOOL_NAME",
+    "apply_report_answers",
     "assemble_report_markdown",
     "build_data_context",
     "build_report_charts",
+    "build_report_questionnaire",
     "build_report_tables",
     "chart_fence",
     "generate_report_markdown",
+    "has_report_artifact",
     "persist_report",
     "report_gen",
 ]

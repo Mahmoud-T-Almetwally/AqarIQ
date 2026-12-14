@@ -95,15 +95,31 @@ _QUESTION_SLOT = {
 
 
 def _template_survey(
-    criteria: Mapping[str, Any], *, max_questions: int, language: str
+    criteria: Mapping[str, Any],
+    *,
+    max_questions: int,
+    language: str,
+    location_options: list[str] | None = None,
 ) -> SurveyBlock:
-    """The deterministic fallback: known-slot-skipping template."""
+    """The deterministic fallback: known-slot-skipping template.
+
+    ``location_options`` are the *programmatic* values (live facet
+    counts when a database is configured) — the survey tool performs
+    its own query for the values it offers; the static list is only the
+    no-database floor.
+    """
     questions = []
     for template in _TEMPLATE_QUESTIONS:
         slots = _QUESTION_SLOT.get(template["key"], (template["key"],))
         if any(criteria.get(slot) for slot in slots):
             continue
         question = dict(template)
+        if template["key"] == "compounds":
+            options = location_options or [
+                "New Cairo", "Sheikh Zayed", "North Coast", "Madinty",
+                "Mostakbal City", "Maadi", "Heliopolis", "6th October",
+            ]
+            question["options"] = options[:12]
         if language == "ar":
             question["label"] = _ARABIC_LABELS[template["key"]]
             if question.get("options") and template["key"] == "property_types":
@@ -124,6 +140,34 @@ def _template_survey(
     )
 
 
+async def location_options(context: ToolContext) -> list[str]:
+    """Live location values for the survey's options — the tool's own
+    bounded query (facet counts), with the static floor when no
+    database is configured. The LLM never authors option values."""
+    if context.session_factory is None:
+        return []
+    try:
+        from src.db.repositories.properties import PropertiesRepository
+        from src.db.search import PropertySearchFilters
+
+        async with context.session_factory() as session:
+            repo = PropertiesRepository(
+                session,
+                redis=context.redis,
+                cache_version=context.cache_version,
+            )
+            facets = await repo.facets(PropertySearchFilters())
+    except Exception as error:  # noqa: BLE001 - options degrade to the floor
+        logger.warning("survey.facets_failed", error=str(error))
+        return []
+    options: list[str] = []
+    for facet in ("city", "compound"):
+        for value, _count in facets.get(facet) or []:
+            if value and str(value) not in options:
+                options.append(str(value))
+    return options[:12]
+
+
 _ARABIC_LABELS = {
     "budget_max_egp": "ميزانيتك القصوى؟",
     "property_types": "نوع العقار؟",
@@ -141,13 +185,19 @@ def _survey_counter() -> int:
 
 
 def _sanitize_llm_survey(
-    data: Mapping[str, Any], criteria: Mapping[str, Any], *, max_questions: int
+    data: Mapping[str, Any],
+    criteria: Mapping[str, Any],
+    *,
+    max_questions: int,
+    location_options: list[str] | None = None,
 ) -> SurveyBlock | None:
     """Validate the LLM's survey design against the block contract.
 
     Unknown kinds, missing labels, already-known slots and overlong
     lists are dropped; a survey with zero valid questions returns
-    ``None`` (caller falls back to the template).
+    ``None`` (caller falls back to the template). Location options are
+    *replaced* with the programmatic values — the model designs the
+    question, the system supplies the answers' vocabulary.
     """
     questions: list[dict[str, Any]] = []
     for raw in data.get("questions") or []:
@@ -183,6 +233,8 @@ def _sanitize_llm_survey(
             ]
             if not options:
                 continue
+            if key == "compounds" and location_options:
+                options = location_options[:12]  # programmatic values
             question["options"] = options[:12]
         questions.append(question)
         if len(questions) >= max_questions:
@@ -214,6 +266,7 @@ async def generate_survey(
     """Design the missing-criteria survey (LLM path, template floor)."""
     language = detect_language(message)
     pool: LLMPool | None = context.pool
+    options = await location_options(context)
     if pool is not None:
         try:
             response = await pool.chat(
@@ -228,7 +281,8 @@ async def generate_survey(
             data = response.json()
             if isinstance(data, dict):
                 survey = _sanitize_llm_survey(
-                    data, criteria, max_questions=max_questions
+                    data, criteria, max_questions=max_questions,
+                    location_options=options,
                 )
                 if survey is not None:
                     return survey
@@ -239,7 +293,10 @@ async def generate_survey(
         except Exception:  # noqa: BLE001 - bad JSON → template
             logger.warning("survey.bad_json_fallback_template")
     return _template_survey(
-        criteria, max_questions=max_questions, language=language
+        criteria,
+        max_questions=max_questions,
+        language=language,
+        location_options=options,
     )
 
 
@@ -282,5 +339,6 @@ __all__ = [
     "apply_survey_answers",
     "detect_language",
     "generate_survey",
+    "location_options",
     "survey_gen",
 ]

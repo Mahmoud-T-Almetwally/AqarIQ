@@ -11,8 +11,10 @@ orchestration framework; the graph here is deliberately linear):
       guard      decision)│                  [turn ends: survey block]
       models)            ├─► db_search ──────────────┐
                        │ ├─► semantic_search ────────┤
-                       │ ├─► data_query ─► chart_gen│
-                       │ └─► report_gen (charts+md) ┘
+                       │ ├─► chart phase ────────────┤   plan → validate →
+                       │ │    (N × chart_gen)        │   repair → execute
+                       │ └─► report_gen (multi-turn) ┘
+                       │      questionnaire ─────────┐ (awaiting_report_input)
                        │                            ▼
                        │                      synthesis ──► done
 
@@ -36,6 +38,32 @@ The rewrite's loop order, made explicit (the agent-loop spec):
    ``chat_synthesis`` call wraps everything into the conversational
    answer (§4 Layer 4).
 
+**The error-feedback loop (the tool-call spec).** Chart calls are
+model-authored JSON (``{x, y, type, filters}``), so misuse is a *data*
+problem, not a crash: an invalid call's errors are sent back to the
+model to fix (:meth:`AgentGraph._repair_chart_call`, at most
+``agent_tool_repair_max_attempts`` rounds — the retry limit that rules
+out infinite loops), and when the budget is spent a best-effort floor
+substitutes defaults so the user still gets a chart. **The client
+never sees a validation error**: failed calls are skipped silently and
+only the synthesized, conversational answer mentions what could not
+be built. The same rule holds for tool failures generally — the raw
+error text is logged server-side, never shipped as a block.
+
+**Charts are multi-call** (the multi-chart request): the planning hop
+may propose up to ``agent_max_charts_per_message`` calls, and each is
+validated/repaired/executed through its own
+:meth:`~src.agent.tools.chart_gen.chart_gen` run — one chart block per
+successful call.
+
+**Reports are multi-turn** (the report tool spec): the first
+``report_gen`` leg is always a *questionnaire* (the model picks the
+filter columns; the values are produced programmatically from the
+database) parked in the state as ``awaiting_report_input``; the answers
+resume the graph into the generate leg (stats search + charts happen
+intrinsically within the tool), and later report requests edit/
+regenerate directly.
+
 Rules encoded here, in one place:
 
 * **Tool budget per message.** At most ``agent_max_tool_calls_per_message``
@@ -44,14 +72,16 @@ Rules encoded here, in one place:
   and every block is emitted the moment it exists, so the frontend
   renders progress and artifacts live rather than waiting for ``done``.
 * **Failures degrade, never crash the chat.** A tool error becomes a
-  text block explaining what happened and what to try instead; an LLM
-  outage in synthesis falls back to a block-only answer (the artifacts
-  are still delivered); the state snapshot is saved regardless.
+  polite text block (never the raw error); an LLM outage in synthesis
+  falls back to a block-only answer (the artifacts are still
+  delivered); the state snapshot is saved regardless.
 * **Quota gates ride on a hook.** The API layer injects
-  ``pre_tool_hook`` — called before each tool with the tool name, it may
+  ``pre_tool_hook`` — called before each quota-gated tool, it may
   raise :class:`~src.core.exceptions.RateLimitExceededError` (the
   ``report_gen`` generation cap) which the graph converts into a
-  conversational "daily limit" block, not a broken stream.
+  conversational "daily limit" block, not a broken stream. Only the
+  report tool's *generate* leg is gated — the questionnaire leg spends
+  no report budget.
 """
 
 from __future__ import annotations
@@ -74,30 +104,43 @@ from src.agent.guardrails import (
     Guardrails,
 )
 from src.agent.intent import IntentResult, IntentRouter
-from src.agent.prompts import build_synthesis_messages
+from src.agent.prompts import (
+    build_chart_planning_messages,
+    build_chart_repair_messages,
+    build_synthesis_messages,
+)
 from src.agent.state import (
     AgentState,
     PHASE_AWAITING_CRITERIA,
+    PHASE_AWAITING_REPORT_INPUT,
     PHASE_COMPLETE,
     ROLE_ASSISTANT,
     ROLE_USER,
 )
 from src.agent.tools.base import ToolContext, ToolError, run_tool
+from src.agent.tools.chart_gen import parse_chart_call
+from src.agent.tools.report_gen import (
+    PHASE_GENERATE,
+    PHASE_QUESTIONNAIRE,
+    apply_report_answers,
+    has_report_artifact,
+)
 from src.agent.tools.survey_gen import apply_survey_answers, detect_language
 from src.core.exceptions import LLMError, RateLimitExceededError
 from src.core.logging import get_logger
 
 logger = get_logger(__name__)
 
-# Intent → ordered tool plan. Each entry is a tool name; arguments are
-# built by the graph from the intent result and state. The chart tools
-# follow the data tool (its dataset rides the shared scratch), so the
-# chart is built from real queried data, never model-invented numbers.
+# Intent → ordered tool plan. Chart and report tools perform their own
+# queries (there is no data-query tool), so ``market_stats`` is one
+# chart_gen leg with the canonical trend call, and ``generate_chart``
+# expands dynamically into the multi-chart phase. The report tool's
+# leg (questionnaire or generate) is resolved per turn from the state.
 _TOOL_PLANS: dict[str, tuple[str, ...]] = {
     "property_search": ("db_search",),
     "semantic_search": ("semantic_search",),
-    "market_stats": ("data_query", "chart_gen"),
-    "generate_chart": ("data_query", "chart_gen"),
+    "market_stats": ("chart_gen",),
+    "generate_chart": (),  # dynamic: the chart phase
     "generate_report": ("report_gen",),
     "survey_response": (),
     "chitchat": (),
@@ -221,8 +264,8 @@ class AgentGraph:
         # paths land here: the free-text path with intent survey_response
         # (heuristic/model routed), and the structured endpoint whose
         # intent_hint already names the destination (property_search /
-        # chitchat) — in that case the API has applied the answers to
-        # the criteria and the resume block only clears the survey state.
+        # generate_report) — in that case the API has applied the answers
+        # to the criteria and the resume block only clears the survey state.
         is_survey_resume = (
             state.phase == PHASE_AWAITING_CRITERIA and state.pending_survey
         )
@@ -245,8 +288,28 @@ class AgentGraph:
             state.phase = PHASE_COMPLETE
             state.pending_survey = None
 
+        # The report tool's questionnaire resumes the same way (the
+        # multi-turn report): any message while a questionnaire is
+        # pending is an answer (or a refinement) — apply it and run the
+        # generate leg. Structured answers arrive as the message JSON;
+        # free text goes through the same slot extraction the criteria
+        # survey uses.
+        report_resume = (
+            state.phase == PHASE_AWAITING_REPORT_INPUT
+            and bool(state.pending_report_survey)
+        )
+        if report_resume:
+            updates = apply_report_answers(
+                state, _survey_answer_payload(message, state)
+            )
+            if updates:
+                intent_result.criteria_updates.update(updates)
+            intent_result.intent = "generate_report"
+            state.phase = PHASE_COMPLETE
+            state.pending_report_survey = None
+
         state.criteria.merge(intent_result.criteria_updates or {})
-        # The routing decision is final now (the resume block above may
+        # The routing decision is final now (the resume blocks above may
         # have rewritten it from survey_response to property_search).
         result.intent = intent_result.intent
         state.intent = intent_result.intent
@@ -269,79 +332,114 @@ class AgentGraph:
         budget = int(
             getattr(context.settings, "agent_max_tool_calls_per_message", 4)
         )
-        for tool_name in plan[:budget]:
-            # The quota gate (reports): a refusal is a block, not an
-            # exception — the chat continues below it.
-            if self._pre_tool_hook is not None and (
-                tool_name in QUOTA_GATED_TOOLS
-            ):
-                try:
-                    await self._pre_tool_hook(tool_name)
-                except RateLimitExceededError as error:
-                    await self._emit(
-                        "tool_start", {"tool": tool_name}
-                    )
-                    await self._emit(
-                        "tool_end",
-                        {"tool": tool_name, "status": "quota_exceeded", "ms": 0},
-                    )
-                    limit_block = TextBlock(
-                        md=_quota_refusal_text(
-                            tool_name, error, language=language
-                        )
-                    ).model_dump()
-                    blocks.append(limit_block)
-                    await self._emit_block(limit_block)
-                    result.tool_events.append(
-                        {
-                            "tool": tool_name,
-                            "status": "quota_exceeded",
-                            "ms": 0,
-                        }
-                    )
-                    continue
+        report_phase = self._report_phase(state, report_resume)
 
-            event = await self._run_one_tool(
-                context, state, tool_name, message, intent_result,
-                language=language,
+        if intent_result.intent == "generate_chart":
+            # The multi-chart phase: plan → validate → repair → execute
+            # (as many chart_gen legs as the request needs, capped).
+            outcome = await self._run_chart_phase(
+                context, state, message, intent_result, language=language,
+                budget=budget,
             )
-            if event is None:
-                continue
-            # A quota-gated tool that failed outright refunds its unit
-            # (L12): the gate charged before the run; a hard failure
-            # means the user paid for nothing.
-            if (
-                event["data"].get("status") == "error"
-                and self._refund_tool_hook is not None
-                and tool_name in QUOTA_GATED_TOOLS
-            ):
-                await self._refund_tool_hook(tool_name)
-            result.tool_events.append(event["data"])
-            tool_outputs.append(event["tool_output"])
-            result.llm_calls += event["llm_calls"]
-            # Live block events: each artifact streams the moment it
-            # exists (the frontend renders progressively; `done` carries
-            # the canonical order).
-            for block in event["blocks"]:
-                blocks.append(block)
-                await self._emit_block(block)
-            if event.get("model"):
-                result.models_used.append(event["model"])
-                result.provider = event.get("provider")
+            blocks.extend(outcome["blocks"])
+            tool_outputs.extend(outcome["tool_outputs"])
+            result.tool_events.extend(outcome["tool_events"])
+            result.llm_calls += outcome["llm_calls"]
+            for model in outcome.get("models", []):
+                result.models_used.append(model)
+                result.provider = outcome.get("provider")
+        else:
+            for tool_name in plan[:budget]:
+                # The quota gate (reports): a refusal is a block, not an
+                # exception — the chat continues below it. Only the
+                # report tool's *generate* leg spends report budget.
+                gate = (
+                    tool_name in QUOTA_GATED_TOOLS
+                    and tool_name != "report_gen"
+                ) or (
+                    tool_name == "report_gen" and report_phase == PHASE_GENERATE
+                )
+                if self._pre_tool_hook is not None and gate:
+                    try:
+                        await self._pre_tool_hook(tool_name)
+                    except RateLimitExceededError as error:
+                        await self._emit(
+                            "tool_start", {"tool": tool_name}
+                        )
+                        await self._emit(
+                            "tool_end",
+                            {"tool": tool_name, "status": "quota_exceeded", "ms": 0},
+                        )
+                        limit_block = TextBlock(
+                            md=_quota_refusal_text(
+                                tool_name, error, language=language
+                            )
+                        ).model_dump()
+                        blocks.append(limit_block)
+                        await self._emit_block(limit_block)
+                        result.tool_events.append(
+                            {
+                                "tool": tool_name,
+                                "status": "quota_exceeded",
+                                "ms": 0,
+                            }
+                        )
+                        continue
 
-        # ── 4. Survey turn: set the phase and finish early ─────────
+                event = await self._run_one_tool(
+                    context, state, tool_name, message, intent_result,
+                    language=language, report_phase=report_phase,
+                )
+                if event is None:
+                    continue
+                # A quota-gated tool that failed outright refunds its unit
+                # (L12): the gate charged before the run; a hard failure
+                # means the user paid for nothing.
+                if (
+                    event["data"].get("status") == "error"
+                    and self._refund_tool_hook is not None
+                    and gate
+                ):
+                    await self._refund_tool_hook(tool_name)
+                result.tool_events.append(event["data"])
+                tool_outputs.append(event["tool_output"])
+                result.llm_calls += event["llm_calls"]
+                # Live block events: each artifact streams the moment it
+                # exists (the frontend renders progressively; `done` carries
+                # the canonical order).
+                for block in event["blocks"]:
+                    blocks.append(block)
+                    await self._emit_block(block)
+                if event.get("model"):
+                    result.models_used.append(event["model"])
+                    result.provider = event.get("provider")
+
+        # ── 4. Survey turns: set the phase and finish early ─────────
         survey_block = next(
             (b for b in blocks if b.get("type") == "survey"), None
         )
         if survey_block is not None:
-            state.phase = PHASE_AWAITING_CRITERIA
-            state.pending_survey = survey_block
+            if report_phase == PHASE_QUESTIONNAIRE and (
+                intent_result.intent == "generate_report"
+            ):
+                # The report tool's questionnaire leg: its own phase, so
+                # the resume knows which state machine to drive.
+                state.phase = PHASE_AWAITING_REPORT_INPUT
+                state.pending_report_survey = survey_block
+                lead_in = (
+                    "قبل ما أكتب التقرير، محتاج منك شوية اختيارات سريعة تحت:"
+                    if language == "ar"
+                    else "Before I write the report, a few quick picks below:"
+                )
+            else:
+                state.phase = PHASE_AWAITING_CRITERIA
+                state.pending_survey = survey_block
+                lead_in = _survey_lead_in(message)
             state.remember_artifact(survey_block)
-            text = _survey_lead_in(message)
-            text_block = TextBlock(md=text).model_dump()
+            text_block = TextBlock(md=lead_in).model_dump()
             blocks.insert(0, text_block)
             await self._emit("block", text_block)
-            state.push_history(ROLE_ASSISTANT, text)
+            state.push_history(ROLE_ASSISTANT, lead_in)
             result.blocks = blocks
             return result
 
@@ -378,6 +476,276 @@ class AgentGraph:
         return result
 
     # ------------------------------------------------------------------
+    # The chart phase: plan → validate → repair → execute (multi-chart)
+    # ------------------------------------------------------------------
+
+    async def _run_chart_phase(
+        self,
+        context: ToolContext,
+        state: AgentState,
+        message: str,
+        intent: IntentResult,
+        *,
+        language: str = "en",
+        budget: int = 4,
+    ) -> dict[str, Any]:
+        """The multi-chart request: as many chart_gen legs as the user
+        asked for, each through the validate/repair feedback loop.
+
+        Nothing about a failed call reaches the client: successful
+        charts stream their blocks; failures are skipped and folded
+        into a compact synthesis note (the conversational layer owns
+        the wording, never the raw validation errors).
+        """
+        charts_cap = min(
+            int(getattr(context.settings, "agent_max_charts_per_message", 4)),
+            budget,
+        )
+        calls = await self._plan_chart_calls(
+            context, state, message, intent, charts_cap
+        )
+
+        blocks: list[dict[str, Any]] = []
+        tool_outputs: list[dict[str, Any]] = []
+        tool_events: list[dict[str, Any]] = []
+        models: list[str] = []
+        provider: str | None = None
+        llm_calls = 1 if context.pool is not None else 0  # the planning hop
+        skipped: list[str] = []
+
+        for index, raw_call in enumerate(calls[:charts_cap]):
+            call: Mapping[str, Any] = raw_call
+            parsed = parse_chart_call(call, base_criteria=state.criteria)
+
+            # ── the error-feedback loop (the retry budget) ──────────
+            attempts = int(
+                getattr(
+                    context.settings, "agent_tool_repair_max_attempts", 2
+                )
+            )
+            while not parsed.ok and attempts > 0 and context.pool is not None:
+                repaired = await self._repair_chart_call(
+                    context, call, parsed.errors
+                )
+                llm_calls += 1
+                if repaired is None:
+                    break
+                call = repaired
+                parsed = parse_chart_call(call, base_criteria=state.criteria)
+                attempts -= 1
+
+            if parsed.ok:
+                spec = parsed.spec
+            else:
+                # Budget spent: the best-effort floor substitutes
+                # defaults — the user gets a chart, not an error.
+                spec = parsed.best_effort()
+                logger.info(
+                    "chart.call_repaired_by_floor",
+                    x=spec.x,
+                    y=spec.y,
+                    errors=len(parsed.errors),
+                )
+
+            await self._emit(
+                "tool_start", {"tool": "chart_gen", "chart": index + 1}
+            )
+            tool_started = time.monotonic()
+            try:
+                output = await run_tool(
+                    "chart_gen", context, state, spec.as_dict()
+                )
+            except ToolError as error:
+                # Execution failed (not validation): skip silently; the
+                # synthesis note carries the count, never the message.
+                logger.warning(
+                    "chart.execution_failed", error=str(error)[:200]
+                )
+                skipped.append(f"chart_{index + 1}")
+                await self._emit(
+                    "tool_end",
+                    {
+                        "tool": "chart_gen",
+                        "chart": index + 1,
+                        "status": "skipped",
+                        "ms": int((time.monotonic() - tool_started) * 1000),
+                    },
+                )
+                tool_events.append(
+                    {
+                        "tool": "chart_gen",
+                        "chart": index + 1,
+                        "status": "skipped",
+                        "ms": int((time.monotonic() - tool_started) * 1000),
+                    }
+                )
+                continue
+            except LLMError as error:
+                logger.warning(
+                    "chart.execution_llm_failed", code=error.code
+                )
+                skipped.append(f"chart_{index + 1}")
+                await self._emit(
+                    "tool_end",
+                    {
+                        "tool": "chart_gen",
+                        "chart": index + 1,
+                        "status": "skipped",
+                        "ms": int((time.monotonic() - tool_started) * 1000),
+                    },
+                )
+                tool_events.append(
+                    {
+                        "tool": "chart_gen",
+                        "chart": index + 1,
+                        "status": "skipped",
+                        "ms": int((time.monotonic() - tool_started) * 1000),
+                    }
+                )
+                continue
+
+            ms = int((time.monotonic() - tool_started) * 1000)
+            await self._emit(
+                "tool_end",
+                {
+                    "tool": "chart_gen",
+                    "chart": index + 1,
+                    "status": "ok",
+                    "ms": ms,
+                },
+            )
+            tool_events.append(
+                {"tool": "chart_gen", "chart": index + 1, "status": "ok", "ms": ms}
+            )
+            chart_blocks = _blocks_from_tool_output("chart_gen", output)
+            for block in chart_blocks:
+                blocks.append(block)
+                await self._emit_block(block)
+            tool_outputs.append(
+                {"tool": "chart_gen", "result": _strip_heavy(output)}
+            )
+
+        if skipped:
+            # Client-safe synthesis note: what the model may tell the
+            # user, phrased conversationally — never the raw errors.
+            tool_outputs.append(
+                {
+                    "tool": "chart_gen",
+                    "result": {
+                        "failed_charts": len(skipped),
+                        "guidance": (
+                            "Some requested charts could not be built; "
+                            "say so plainly and suggest rephrasing or "
+                            "widening the criteria."
+                        ),
+                    },
+                }
+            )
+        return {
+            "blocks": blocks,
+            "tool_outputs": tool_outputs,
+            "tool_events": tool_events,
+            "llm_calls": llm_calls,
+            "models": models,
+            "provider": provider,
+        }
+
+    async def _plan_chart_calls(
+        self,
+        context: ToolContext,
+        state: AgentState,
+        message: str,
+        intent: IntentResult,
+        charts_cap: int,
+    ) -> list[dict[str, Any]]:
+        """Ask the model for the turn's chart calls; the deterministic
+        floor answers when the model is unavailable or unusable."""
+        if context.pool is not None:
+            try:
+                response = await context.pool.chat(
+                    build_chart_planning_messages(
+                        message,
+                        str(state.criteria.model_dump(exclude_defaults=True)),
+                        max_charts=charts_cap,
+                    ),
+                    task="utility_json",
+                    temperature=0.0,
+                    response_json=True,
+                    max_tokens=800,
+                    session_id=context.session_id,
+                    user_id=context.user_id,
+                )
+                calls = _extract_chart_calls(response.json())
+                if calls:
+                    return calls[:charts_cap]
+                logger.info("chart.planning_empty_floor")
+            except LLMError as error:
+                logger.warning(
+                    "chart.planning_fallback", error_code=error.code
+                )
+            except Exception:  # noqa: BLE001 - bad JSON → floor
+                logger.warning("chart.planning_bad_json")
+        # The floor: one canonical trend chart, the decision model's
+        # type pick (or line).
+        return [
+            {
+                "x": "month",
+                "y": "avg_price_per_m2",
+                "type": intent.chart_type or "line",
+                "filters": {},
+            }
+        ]
+
+    async def _repair_chart_call(
+        self,
+        context: ToolContext,
+        call: Mapping[str, Any],
+        errors: list[str],
+    ) -> Mapping[str, Any] | None:
+        """One error-feedback round: the invalid call plus its errors
+        back to the model. ``None`` means "no repair available" — the
+        caller's floor takes over."""
+        if context.pool is None:
+            return None
+        try:
+            response = await context.pool.chat(
+                build_chart_repair_messages(call, errors),
+                task="utility_json",
+                temperature=0.0,
+                response_json=True,
+                max_tokens=400,
+                session_id=context.session_id,
+                user_id=context.user_id,
+            )
+        except LLMError as error:
+            logger.warning("chart.repair_unavailable", error_code=error.code)
+            return None
+        try:
+            data = response.json()
+        except Exception:  # noqa: BLE001 - bad JSON → floor
+            logger.warning("chart.repair_bad_json")
+            return None
+        if isinstance(data, Mapping) and "x" in data:
+            return dict(data)
+        if (
+            isinstance(data, Mapping)
+            and isinstance(data.get("charts"), list)
+            and data["charts"]
+            and isinstance(data["charts"][0], Mapping)
+        ):
+            return dict(data["charts"][0])
+        return None
+
+    def _report_phase(self, state: AgentState, report_resume: bool) -> str:
+        """Which leg of the multi-turn report tool runs this turn:
+        the questionnaire (first leg, always first) or the generate
+        leg (a resumed questionnaire, or the edit path — a report
+        already exists in the session)."""
+        if report_resume or has_report_artifact(state):
+            return PHASE_GENERATE
+        return PHASE_QUESTIONNAIRE
+
+    # ------------------------------------------------------------------
     # Tool execution (uniform events + error wrapping)
     # ------------------------------------------------------------------
 
@@ -390,6 +758,7 @@ class AgentGraph:
         intent: IntentResult,
         *,
         language: str = "en",
+        report_phase: str = PHASE_GENERATE,
     ) -> dict[str, Any] | None:
         """Run one tool; returns the SSE event + its blocks + outputs,
         or ``None`` when the tool failed (failure block already built)."""
@@ -397,18 +766,20 @@ class AgentGraph:
             "tool_start", {"tool": tool_name}
         )
         started = time.monotonic()
-        arguments = self._tool_arguments(tool_name, message, intent)
+        arguments = self._tool_arguments(
+            tool_name, message, intent, report_phase=report_phase
+        )
         try:
             output = await run_tool(tool_name, context, state, arguments)
         except ToolError as error:
+            # A tool-level failure: the raw error is server-side
+            # knowledge (logged), never client copy — the user hears a
+            # polite retry hint instead (the error-feedback posture).
             logger.warning(
                 "agent.tool_failed", tool=tool_name, error=str(error)
             )
             block = TextBlock(
-                md=(
-                    f"That request hit a snag ({error}). "
-                    "Try rephrasing or widening the criteria."
-                )
+                md=_tool_failure_text(tool_name, language=language)
             ).model_dump()
             await self._emit(
                 "tool_end",
@@ -485,26 +856,30 @@ class AgentGraph:
         }
 
     def _tool_arguments(
-        self, tool_name: str, message: str, intent: IntentResult
+        self,
+        tool_name: str,
+        message: str,
+        intent: IntentResult,
+        *,
+        report_phase: str = PHASE_GENERATE,
     ) -> dict[str, Any]:
         """Per-tool arguments from the intent decision + message.
 
-        The chart tool receives the decision model's chart-type pick
-        plus its data query (graph spec: "a data query + a config");
-        the report tool receives the message; the search tools receive
-        the message for logging/summarization.
+        ``chart_gen`` receives the canonical trend call (the
+        ``market_stats`` turn: the chart tool performs its own query,
+        with the session criteria riding as the filter base);
+        ``report_gen`` receives the message plus its current leg; the
+        search tools receive the message for logging/summarization.
         """
         if tool_name == "chart_gen":
-            arguments: dict[str, Any] = {"message": message}
-            if intent.chart_type:
-                arguments["chart_type"] = intent.chart_type
-                arguments["config"] = {"type": intent.chart_type}
-            arguments["data_query"] = {"metric": "avg_price_per_m2"}
-            if intent.chart_type == "scatter":
-                arguments["data_query"] = {"metric": "price_vs_size"}
-            return arguments
+            return {
+                "x": "month",
+                "y": "avg_price_per_m2",
+                "type": intent.chart_type or "line",
+                "filters": {},
+            }
         if tool_name == "report_gen":
-            return {"message": message}
+            return {"message": message, "phase": report_phase}
         return {"message": message}
 
     # ------------------------------------------------------------------
@@ -550,6 +925,19 @@ class AgentGraph:
 # ---------------------------------------------------------------------------
 
 
+def _extract_chart_calls(data: Any) -> list[dict[str, Any]]:
+    """The planning response → a list of raw chart calls (tolerant of
+    the single-call shape and a stray wrapper key)."""
+    if isinstance(data, Mapping):
+        if isinstance(data.get("charts"), list):
+            return [dict(c) for c in data["charts"] if isinstance(c, Mapping)]
+        if "x" in data:
+            return [dict(data)]
+    if isinstance(data, list):
+        return [dict(c) for c in data if isinstance(c, Mapping)]
+    return []
+
+
 def _survey_answer_payload(
     message: str, state: AgentState
 ) -> dict[str, Any]:
@@ -576,8 +964,8 @@ def _survey_answer_payload(
             # answers dict is accepted too.
             answers = data.get("answers")
             if isinstance(answers, dict):
-                return _sanitize_model_criteria(answers)
-            return _sanitize_model_criteria(data)
+                return answers
+            return data
     return _sanitize_model_criteria(extract_criteria_heuristic(message))
 
 
@@ -587,6 +975,21 @@ def _survey_lead_in(message: str) -> str:
     if detect_language(message) == "ar":
         return "عشان أجهّز لك أفضل النتائج، محتاج أعرف منك شوية تفاصيل سريعة:"
     return "I'd like to narrow this down before searching — a few quick questions:"
+
+
+def _tool_failure_text(tool_name: str, *, language: str = "en") -> str:
+    """Client-safe wording for a tool failure (the raw error never
+    ships — it is logged server-side, the user gets the polite
+    retry hint)."""
+    if language == "ar":
+        return (
+            "الطلب ده واجه مشكلة في التنفيذ. جرّب تعيد صياغته أو توسّع "
+            "شوية في المعايير."
+        )
+    return (
+        "That request hit a snag on my side. Try rephrasing it, or widen "
+        "the criteria a little."
+    )
 
 
 def _quota_refusal_text(
@@ -650,14 +1053,14 @@ def _artifacts_fallback_text(
         if "properties" in kinds:
             return "دي النتائج اللي لقيتها — الوحدات المطابقة تحت."
         if "chart" in kinds:
-            return "ده جراف اتجاهات السوق."
+            return "دي الجرافات اللي طلبتها."
         if "report" in kinds:
             return "تقرير السوق جاهز تحت."
         return "دي النتائج."
     if "properties" in kinds:
         return "Here's what I found — the matching properties are below."
     if "chart" in kinds:
-        return "Here's the market trend chart."
+        return "Here are the charts you asked for."
     if "report" in kinds:
         return "Your market report is ready below."
     return "Here's what I found."
@@ -695,6 +1098,13 @@ def _blocks_from_tool_output(
                 ).model_dump()
             )
     elif tool_name == "report_gen":
+        if output.get("phase") == PHASE_QUESTIONNAIRE:
+            # The multi-turn report's first leg: the questionnaire is a
+            # survey block (its values were produced programmatically).
+            survey = output.get("survey") or {}
+            if survey:
+                blocks.append(SurveyBlock.model_validate(survey).model_dump())
+            return blocks
         # The report's embedded charts also stream as live chart blocks
         # (interactive in-app), while the .md file keeps its fenced
         # copies (report spec: chart generation *within the file*).
@@ -719,7 +1129,7 @@ def _blocks_from_tool_output(
     elif tool_name == "survey_gen":
         survey = output.get("survey") or {}
         blocks.append(SurveyBlock.model_validate(survey).model_dump())
-    elif tool_name in ("stats_search", "data_query"):
+    elif tool_name in ("stats_search", "queries"):
         # Data rides inside charts/reports/synthesis; the block is the
         # chart, not a table.
         pass
@@ -732,9 +1142,8 @@ def _strip_heavy(output: Mapping[str, Any]) -> Mapping[str, Any]:
     if not isinstance(output, dict):
         return output
     stripped = dict(output)
-    stripped.pop("series", None)
-    stripped.pop("dataset", None)
-    stripped.pop("charts", None)
+    for key in ("series", "dataset", "charts", "config", "points", "md"):
+        stripped.pop(key, None)
     return stripped
 
 

@@ -806,6 +806,17 @@ def build_facets_select(
         .group_by(Location.compound)
     )
 
+    # City facet: same disjunctive rule — clear the city list only, keep
+    # the compound/governorate filters. (The agent's query engine reads
+    # it for "supply by city" charts; the read API may expose it too.)
+    city_where = without(cities=None, location_ids=None)
+    facets["city"] = (
+        select(Location.city, func.count(Property.id))
+        .join(Property, Property.location_id == Location.id)
+        .where(*city_where)
+        .group_by(Location.city)
+    )
+
     # Governorate facet: same rule — clear the governorate list only,
     # keep the city/compound filters (choosing a city should narrow the
     # governorate facet to that city's governorate, not the country).

@@ -244,6 +244,14 @@ class Settings(BaseSettings):
     # Upper bound on tool executions per message (the graph is linear;
     # this guards against future loops).
     agent_max_tool_calls_per_message: int = 4
+    # How many charts one message may request (the multi-chart request:
+    # "a trend line and a type-mix pie" is two calls; the practical cap
+    # keeps one enthusiastic ask inside a turn budget).
+    agent_max_charts_per_message: int = 4
+    # How many times the error-feedback loop sends an invalid tool call
+    # back to the model for repair before the best-effort floor takes
+    # over (the retry limit that rules out infinite repair loops).
+    agent_tool_repair_max_attempts: int = 2
     # Survey size cap (§4 survey tool: "a clean state machine with one
     # extra round-trip" — keep it a tap-through, not a form).
     agent_survey_max_questions: int = 4

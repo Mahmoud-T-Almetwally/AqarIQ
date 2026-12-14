@@ -2,45 +2,73 @@
 
 Charts are JSON UI data, never server-rendered images (§6 decision
 table): the frontend's Chart.js renders interactive Arabic charts
-natively. The rewrite turns the old two-hardcoded-kinds tool into a
-**type registry** driven by the two things the agent supplies (graph
-spec: "the agent uses [the] tool by providing a data query + a config
-for the chart"):
+natively. The agent calls this tool with one JSON object per chart —
+the tool-call contract of the rewrite:
 
-* a **data query** — the metric the chart draws from
-  (:mod:`src.agent.tools.data_query`): the turn's shared dataset when
-  a sibling already ran one (``market_stats`` turns), or a fresh query
-  otherwise (``chart:''``-only turns);
-* a **chart config** — ``{"type": ..., "title": ..., "x_label": ...,
-  "y_label": ...}``; the type comes from the decision model's
-  ``chart_type`` pick (a choice question over the registry) or the
-  caller's explicit config.
+.. code-block:: json
 
-Supported types (each maps to the exact Chart.js v4 shape the
-frontend's react-chartjs-2 mount renders — ``Bar``, ``Line``, ``Pie``,
-``Doughnut``; scatter and area ride the Line controller):
+    {
+      "x": "month",                  // dimension or size_m2
+      "y": "avg_price_per_m2",       // measure; cannot equal x
+      "type": "line",                // from the type registry
+      "filters": {"budget": "5M"}    // the browsing/market-stats set
+    }
 
-* ``line`` — a trend over time (labels + series);
-* ``area`` — a line with filled volume;
-* ``scatter`` — numeric x/y points (price vs size), rendered as a
-  Line controller with ``showLine: false``;
-* ``bar`` / ``hbar`` — category comparisons, vertical or horizontal;
-* ``pie`` / ``doughnut`` — shares of a whole (single series).
+The tool performs its **query intrinsically** (there is no separate
+data-query tool anymore): the (x, y) pair names the aggregation and
+``filters`` narrows it — parsed and corrected by
+:mod:`src.agent.tools.filters`, executed by
+:mod:`src.agent.tools.queries` over the same stats-first, Redis-cached
+paths the read API uses.
 
-The builders are pure and synchronous — no LLM, no database, no
-session: given a dataset they deterministically emit the Chart.js
-config, which keeps them unit-testable and cheap (zero extra LLM calls
-for an explicit "ارسم جراف" request).
+**Validation & correction, in one place** (:func:`parse_chart_call`):
+
+* unknown columns are fuzzy-resolved (aliases, plurals, prefixes);
+* ``x == y`` is an error (retry-worthy) — the best-effort floor
+  substitutes the default measure for the axis that stays;
+* swapped axes (a measure in ``x``, a dimension in ``y``) are swapped;
+* invalid pairs are errors whose message lists the valid pairs — the
+  error-feedback loop sends them back to the model to fix, and only
+  after the retry budget is spent does the floor pick the default
+  measure for ``x``;
+* unknown or shape-mismatched types are corrected to the source's
+  natural type (a pie of a timeseries is not a chart, it is a mistake).
+
+The tool is **callable many times in one turn** (the multi-chart
+request): the graph plans up to ``agent_max_charts_per_message`` calls
+and executes each through this path; every successful call emits its
+own chart block. Call failures after the repair budget are skipped
+silently — the client sees the charts that worked, never a raw error
+(the graph's error-feedback loop owns that policy).
+
+The config builders stay pure and synchronous — no LLM, no database,
+no session: given a dataset they deterministically emit the Chart.js
+v4 config the frontend's react-chartjs-2 mount renders (``Bar``,
+``Line``, ``Pie``, ``Doughnut``; scatter rides the Line controller).
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from typing import Any
 from collections.abc import Mapping
 
 from src.agent.state import AgentState
 from src.agent.tools.base import ToolContext, ToolError, register_tool
+from src.agent.tools.filters import parse_filters
+from src.agent.tools.queries import (
+    ALL_COLUMNS,
+    DEFAULT_MONTHS,
+    DIMENSIONS,
+    MEASURES,
+    VALID_PAIRS,
+    clamp_months,
+    default_measure_for,
+    run_query,
+    source_for,
+)
 from src.core.logging import get_logger
+from src.db.search import PropertySearchFilters
 
 logger = get_logger(__name__)
 
@@ -60,6 +88,310 @@ _COLORS = (
 # Y-axis label: EGP/m² values are large; divide for readability.
 _PER_M2_AXIS_LABEL = "EGP/m² (thousands)"
 _PER_M2_DIVISOR = 1000
+
+# Column aliases the fuzzy resolver knows (beyond exact/plural forms).
+_COLUMN_ALIASES: dict[str, str] = {
+    # dimensions
+    "month": "month", "months": "month", "time": "month",
+    "date": "month", "period": "month", "timeline": "month",
+    "city": "city", "cities": "city", "city_name": "city",
+    "compound": "compound", "compounds": "compound",
+    "compound_name": "compound",
+    "governorate": "governorate", "governorates": "governorate",
+    "gov": "governorate",
+    "property_type": "property_type", "property_types": "property_type",
+    "type": "property_type", "types": "property_type",
+    "unit_type": "property_type", "kind": "property_type",
+    "price_band": "price_band", "bands": "price_band",
+    "band": "price_band", "price_range": "price_band",
+    "price_bucket": "price_band", "budget_band": "price_band",
+    "delivery_year": "delivery_year", "year": "delivery_year",
+    "delivery": "delivery_year", "handover": "delivery_year",
+    "finishing": "finishing", "finish": "finishing",
+    # measures
+    "avg_price_per_m2": "avg_price_per_m2", "price_per_m2": "avg_price_per_m2",
+    "avg_price": "avg_price_per_m2", "ppsm": "avg_price_per_m2",
+    "price_per_sqm": "avg_price_per_m2", "meter_price": "avg_price_per_m2",
+    "sqm_price": "avg_price_per_m2", "average_price_per_m2": "avg_price_per_m2",
+    "count": "count", "counts": "count", "total": "count",
+    "listings": "count", "listing_count": "count",
+    "num_properties": "count", "number": "count", "quantity": "count",
+    "supply": "count",
+    "price_egp": "price_egp", "price": "price_egp",
+    "total_price": "price_egp", "ask_price": "price_egp",
+    "prices": "price_egp",
+    # numeric
+    "size_m2": "size_m2", "size": "size_m2", "sqm": "size_m2",
+    "m2": "size_m2", "meters": "size_m2", "space": "size_m2",
+    "area_in_m2": "size_m2",
+}
+
+
+# ---------------------------------------------------------------------------
+# The call spec (validated) and its parse result
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ChartCallSpec:
+    """One validated chart call — what the tool executes."""
+
+    x: str
+    y: str
+    chart_type: str
+    filters: PropertySearchFilters
+    months: int = DEFAULT_MONTHS
+    title: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "x": self.x,
+            "y": self.y,
+            "type": self.chart_type,
+            "filters": self.filters.model_dump(
+                mode="json", exclude_defaults=True
+            ),
+            "months": self.months,
+            "title": self.title,
+        }
+
+
+@dataclass
+class ChartCallParseResult:
+    """parse_chart_call's answer: the spec (always constructed, from
+    whatever parsed), the errors to feed back to the model, and the
+    corrections already applied.
+
+    ``spec`` carries the *salvageable* parse — defaults substituted
+    for whatever failed — so :meth:`best_effort` can work from it.
+    Callers gate execution on :attr:`ok` (no errors), not on ``spec``
+    being present."""
+
+    spec: ChartCallSpec
+    corrections: list[str] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+    @property
+    def ok(self) -> bool:
+        return not self.errors
+
+    def best_effort(self) -> ChartCallSpec:
+        """The final fallback after the repair budget is spent: keep
+        what is salvageable and substitute the defaults for what is
+        not, so the user gets *a* chart rather than an error message.
+        Every substitution is recorded on ``corrections`` (the caller
+        surfaces the fixes in telemetry, never to the client)."""
+        x, y = _salvage_pair(self.spec)
+        source = source_for(x, y) or "stats_series"
+        chart_type = self.spec.chart_type
+        if chart_type not in CHART_TYPES or not _type_fits(chart_type, source):
+            fixed = default_type_for_source(source)
+            self.corrections.append(
+                f"type: {chart_type!r} does not fit the {source} data; "
+                f"using {fixed!r}"
+            )
+            chart_type = fixed
+        if self.errors:
+            self.corrections.append(
+                f"resolved {len(self.errors)} validation error(s) with "
+                "defaults (x/y/type/substituted as noted)"
+            )
+            logger.info(
+                "chart.call_best_effort",
+                x=x,
+                y=y,
+                type=chart_type,
+                resolved=len(self.errors),
+            )
+            self.errors = []  # the floor resolved them
+        return ChartCallSpec(
+            x=x,
+            y=y,
+            chart_type=chart_type,
+            filters=self.spec.filters,
+            months=self.spec.months,
+            title=self.spec.title,
+        )
+
+
+def resolve_column(name: Any) -> str | None:
+    """One column mention → a canonical column name (fuzzy, tolerant)."""
+    if not isinstance(name, str) or not name.strip():
+        return None
+    token = name.strip().lower().replace("-", "_").replace(" ", "_")
+    if token in _COLUMN_ALIASES:
+        return _COLUMN_ALIASES[token]
+    if token in ALL_COLUMNS:
+        return token
+    # plural of a canonical column ("months" already aliased; covers
+    # future columns): strip a trailing s and retry.
+    if token.endswith("s") and token[:-1] in ALL_COLUMNS:
+        return token[:-1]
+    # prefix match — "avg_p" → avg_price_per_m2; ambiguous prefixes
+    # resolve only when exactly one column starts with them.
+    starts = [c for c in ALL_COLUMNS if c.startswith(token)]
+    if len(starts) == 1:
+        return starts[0]
+    return None
+
+
+def default_type_for_source(source: str) -> str:
+    """The natural chart type for a data source (the shape's default)."""
+    if source == "stats_series":
+        return "line"
+    if source == "scatter":
+        return "scatter"
+    return "bar"
+
+
+def _type_fits(chart_type: str, source: str) -> bool:
+    """Whether a chart type can represent the source's shape."""
+    if source == "scatter":
+        return chart_type == "scatter"
+    if source == "stats_series":
+        return chart_type in ("line", "area", "bar", "hbar")
+    return chart_type in ("bar", "hbar", "pie", "doughnut", "line", "area")
+
+
+def parse_chart_call(
+    raw: Any,
+    *,
+    base_criteria: Any = None,
+) -> ChartCallParseResult:
+    """Validate + correct one model-authored chart call.
+
+    Errors are messages the error-feedback loop sends back to the
+    model (retry-worthy problems: unknown columns, x == y, invalid
+    pairs, unknown types). Corrections are fixes already applied —
+    they ride along for logging/telemetry, never to the client.
+    """
+    if not isinstance(raw, Mapping):
+        return ChartCallParseResult(
+            spec=_default_spec(),
+            errors=[
+                "the chart call must be a JSON object with x, y, type "
+                "and filters"
+            ],
+        )
+    corrections: list[str] = []
+    errors: list[str] = []
+
+    # -- columns -----------------------------------------------------------
+    raw_x = raw.get("x")
+    raw_y = raw.get("y")
+    x = resolve_column(raw_x)
+    y = resolve_column(raw_y)
+    if x is None:
+        if raw_x is not None:
+            errors.append(
+                f"unknown x column {raw_x!r}; valid: "
+                f"{', '.join(DIMENSIONS + ('size_m2',))}"
+            )
+    if y is None:
+        if raw_y is not None:
+            errors.append(
+                f"unknown y column {raw_y!r}; valid: {', '.join(MEASURES)}"
+            )
+    if x is not None and raw_x != x:
+        corrections.append(f"x: {raw_x!r} → {x!r}")
+    if y is not None and raw_y != y:
+        corrections.append(f"y: {raw_y!r} → {y!r}")
+
+    # swapped axes: a measure in x and a dimension in y is the classic
+    # transposition — swap it, note it.
+    if (
+        x is not None and y is not None
+        and x in MEASURES and y not in MEASURES
+    ):
+        x, y = y, x
+        corrections.append(f"axes swapped (measures belong in y): x={x}, y={y}")
+
+    # x == y — never a chart; retry-worthy, floor substitutes y.
+    if x is not None and x == y:
+        errors.append(
+            f"y cannot be the same as x (both {x!r}); pick a measure for y"
+        )
+        y = None
+
+    # the pair must name a real query
+    if x is not None and y is not None and (x, y) not in VALID_PAIRS:
+        errors.append(
+            f"the (x={x!r}, y={y!r}) pair has no data source; valid pairs: "
+            + ", ".join(f"({a}, {b})" for a, b in VALID_PAIRS)
+        )
+        y = None  # the floor picks the default measure for x
+
+    # -- type ---------------------------------------------------------------
+    raw_type = raw.get("type")
+    chart_type: str | None = None
+    if raw_type is not None:
+        token = str(raw_type).strip().lower()
+        if token in CHART_TYPES:
+            chart_type = token
+        else:
+            errors.append(
+                f"unknown chart type {raw_type!r}; valid: "
+                f"{', '.join(CHART_TYPES)}"
+            )
+    if chart_type is not None and x is not None and y is not None:
+        source = source_for(x, y)
+        if source and not _type_fits(chart_type, source):
+            fixed = default_type_for_source(source)
+            corrections.append(
+                f"type: {chart_type!r} cannot show {source} data; "
+                f"using {fixed!r}"
+            )
+            chart_type = fixed
+
+    # -- filters ------------------------------------------------------------
+    filters_result = parse_filters(raw.get("filters"), base=base_criteria)
+    corrections.extend(filters_result.corrections)
+    errors.extend(filters_result.errors)
+
+    months = clamp_months(raw.get("months"))
+    title = str(raw.get("title")) if raw.get("title") else None
+
+    # The spec always exists — defaults stand in for whatever failed —
+    # so best_effort() has the salvageable parts. Callers gate on
+    # ``.ok`` (no errors) before executing.
+    x_floor = x if x is not None else "month"
+    y_floor = y
+    if y_floor is None or (x_floor, y_floor) not in VALID_PAIRS:
+        y_floor = default_measure_for(x_floor) or "avg_price_per_m2"
+    source = source_for(x_floor, y_floor) or "stats_series"
+    if chart_type is None:
+        chart_type = default_type_for_source(source)
+    return ChartCallParseResult(
+        spec=ChartCallSpec(
+            x=x_floor,
+            y=y_floor,
+            chart_type=chart_type,
+            filters=filters_result.filters or PropertySearchFilters(),
+            months=months,
+            title=title,
+        ),
+        corrections=corrections,
+        errors=errors,
+    )
+
+
+def _default_spec() -> ChartCallSpec:
+    """The canonical trend — the floor every unparseable call falls to."""
+    return ChartCallSpec(
+        x="month",
+        y="avg_price_per_m2",
+        chart_type="line",
+        filters=PropertySearchFilters(),
+    )
+
+
+def _salvage_pair(spec: ChartCallSpec) -> tuple[str, str]:
+    """Pick the (x, y) the best-effort floor falls back to."""
+    x = spec.x if spec.x in DIMENSIONS + ("size_m2",) else "month"
+    y = spec.y
+    if (x, y) not in VALID_PAIRS or x == y:
+        y = default_measure_for(x) or "avg_price_per_m2"
+    return x, y
 
 
 # ---------------------------------------------------------------------------
@@ -264,54 +596,6 @@ def _default_type_for_dataset(dataset: Mapping[str, Any]) -> str:
     return "bar"
 
 
-def _dataset_from_legacy_stats(
-    stats_result: Mapping[str, Any],
-) -> dict[str, Any] | None:
-    """Bridge: a stats_search result (the pre-rewrite shared scratch)
-    → the timeseries dataset shape."""
-    series = stats_result.get("series") or []
-    if not series:
-        return None
-    month_keys: list[str] = []
-    for entry in series:
-        for point in entry.get("points") or []:
-            month = point.get("stat_month")
-            if month and month not in month_keys:
-                month_keys.append(month)
-    month_keys.sort()
-    datasets: list[dict[str, Any]] = []
-    for entry in series:
-        location = entry.get("location") or {}
-        name = (
-            location.get("compound")
-            or location.get("city")
-            or location.get("governorate")
-            or "Market"
-        )
-        ptype = entry.get("property_type")
-        label = f"{name} · {ptype}" if ptype and ptype != "all" else name
-        by_month = {
-            p.get("stat_month"): p.get("avg_price_per_m2")
-            for p in entry.get("points") or []
-        }
-        values: list[float | None] = []
-        for month in month_keys:
-            raw = by_month.get(month)
-            try:
-                values.append(
-                    round(float(raw) / _PER_M2_DIVISOR, 2) if raw else None
-                )
-            except (TypeError, ValueError):
-                values.append(None)
-        datasets.append({"label": label, "data": values})
-    return {
-        "kind": "timeseries",
-        "labels": month_keys,
-        "series": datasets,
-        "unit": _PER_M2_AXIS_LABEL,
-    }
-
-
 def build_chart_config(
     dataset: Mapping[str, Any],
     config: Mapping[str, Any],
@@ -347,7 +631,7 @@ def build_chart_config(
             if v is not None
         ]
         if not labels or not values:
-            return _pie_empty(chart_type, title)
+            return _empty_result(f"no_data_for_{chart_type}", title)
         return pie_chart_config(
             title, labels, values, doughnut=(chart_type == "doughnut")
         )
@@ -363,8 +647,8 @@ def build_chart_config(
             points.append({"x": float(x), "y": float(y)})
         if not points:
             raise ToolError(
-                "A scatter chart needs x/y points; run the price_vs_size "
-                "data query first.",
+                "A scatter chart needs x/y points; use the "
+                "(size_m2, price_egp) pair.",
                 details={"dataset_kind": kind},
             )
         return scatter_chart_config(
@@ -409,10 +693,6 @@ def build_chart_config(
     )
 
 
-def _pie_empty(chart_type: str, title: str) -> dict[str, Any]:
-    return _empty_result(f"no_data_for_{chart_type}", title)
-
-
 # ---------------------------------------------------------------------------
 # The tool
 # ---------------------------------------------------------------------------
@@ -422,86 +702,92 @@ def _pie_empty(chart_type: str, title: str) -> dict[str, Any]:
 async def chart_gen(
     context: ToolContext, state: AgentState, arguments: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Build a Chart.js config from a data query + the agent's config.
+    """Build one Chart.js config from an (x, y, type, filters) call,
+    performing the data query intrinsically.
 
-    Resolution order for the dataset:
-
-    1. ``context.shared["last_dataset"]`` — a data_query (or report)
-       run earlier in the same turn;
-    2. the legacy ``last_stats`` bridge (a stats_search result);
-    3. a fresh :mod:`~src.agent.tools.data_query` run with the
-       ``data_query`` argument (or the default metric), when a database
-       is configured.
-
-    The chart type comes from ``arguments["config"]["type"]``, then
-    ``arguments["chart_type"]`` (the decision model's pick), then the
-    dataset's natural default.
+    ``arguments`` is the call object — either the graph's repaired spec
+    or a raw model-authored call (the same shape); both go through the
+    same parse/correct floor here, so direct registry use is as safe as
+    the planned path.
     """
-    dataset: Mapping[str, Any] | None = context.shared.get("last_dataset")
-    if dataset is None:
-        legacy_stats = context.shared.get("last_stats")
-        if isinstance(legacy_stats, Mapping) and legacy_stats.get("series"):
-            dataset = _dataset_from_legacy_stats(legacy_stats)
-    if dataset is None and context.session_factory is not None:
-        from src.agent.tools.data_query import data_query
+    parsed_result = parse_chart_call(arguments, base_criteria=state.criteria)
+    if parsed_result.ok:
+        spec = parsed_result.spec
+    else:
+        # The graph's repair loop already ran; this is the last floor.
+        spec = parsed_result.best_effort()
 
-        query = dict(arguments.get("data_query") or {})
-        if not query.get("metric"):
-            # Legacy ``kind`` argument and the default both mean the
-            # stats trend; the scatter default rides the price/size
-            # metric so an explicit "scatter" pick works standalone.
-            requested_type = (
-                (arguments.get("config") or {}).get("type")
-                or arguments.get("chart_type")
-            )
-            legacy_kind = arguments.get("kind")
-            if requested_type == "scatter":
-                query["metric"] = "price_vs_size"
-            elif legacy_kind == "price_bands":
-                query["metric"] = "price_bands"
-            else:
-                query["metric"] = "avg_price_per_m2"
-        query_result = await data_query(context, state, {"query": query})
-        dataset = query_result.get("dataset")
-        context.shared["last_dataset"] = dataset
-
-    if not isinstance(dataset, Mapping) or not dataset.get("kind"):
-        return _empty_result("no_data_available")
-
-    config = dict(arguments.get("config") or {})
-    if not config.get("type") and arguments.get("chart_type"):
-        config["type"] = arguments.get("chart_type")
-    if not config.get("title"):
-        config["title"] = (
-            context.shared.get("last_dataset_title")
-            or (dataset.get("title"))
-            or arguments.get("title")
+    dataset = await run_query(context, state, {
+        "x": spec.x,
+        "y": spec.y,
+        "filters": spec.filters,
+        "months": spec.months,
+    })
+    if dataset.get("empty"):
+        return _empty_result(
+            dataset.get("reason") or "no_data_available",
+            title=spec.title,
         )
 
-    built = build_chart_config(
+    config = build_chart_config(
         dataset,
-        config,
-        fallback_title=str(arguments.get("title") or "Chart"),
+        {
+            "type": spec.chart_type,
+            "title": spec.title or dataset.get("title"),
+            "x_label": _axis_label(spec.x),
+            "y_label": _axis_label(spec.y),
+        },
+        fallback_title=str(dataset.get("title") or "Chart"),
     )
     result = {
         "tool": TOOL_NAME,
-        "title": built["options"]["plugins"]["title"]["text"],
-        "config": built,
+        "title": config["options"]["plugins"]["title"]["text"],
+        "config": config,
         "empty": False,
-        "chart_type": config.get("type") or _default_type_for_dataset(dataset),
+        "chart_type": spec.chart_type,
+        "x": spec.x,
+        "y": spec.y,
         "dataset_kind": dataset.get("kind"),
+        "source": dataset.get("source"),
+        "summary": dataset.get("summary") or {},
+        "corrections": parsed_result.corrections,
     }
     context.shared["last_chart"] = result
+    context.shared["last_dataset"] = {
+        "kind": dataset.get("kind"),
+        "labels": dataset.get("labels") or [],
+        "series": dataset.get("series") or [],
+        "points": dataset.get("points") or [],
+        "unit": dataset.get("unit"),
+    }
+    context.shared["last_dataset_title"] = result["title"]
     return result
+
+
+def _axis_label(column: str) -> str | None:
+    """Human axis label for a column (Chart.js axis titles)."""
+    labels = {
+        "month": "Month",
+        "avg_price_per_m2": _PER_M2_AXIS_LABEL,
+        "count": "Properties",
+        "price_egp": "Price (M EGP)",
+        "size_m2": "Size (m²)",
+    }
+    return labels.get(column, column.replace("_", " ").title())
 
 
 __all__ = [
     "CHART_TYPES",
     "TOOL_NAME",
+    "ChartCallParseResult",
+    "ChartCallSpec",
     "bar_chart_config",
     "build_chart_config",
     "chart_gen",
+    "default_type_for_source",
     "line_chart_config",
+    "parse_chart_call",
     "pie_chart_config",
+    "resolve_column",
     "scatter_chart_config",
 ]

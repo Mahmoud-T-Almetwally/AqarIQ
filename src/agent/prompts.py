@@ -43,8 +43,8 @@ from src.agent.llm.sr import choice_question, noul_question, score_question
 # The canonical intent vocabulary (graph routes on these).
 INTENTS: tuple[str, ...] = (
     "property_search",    # find units → db_search carousel
-    "market_stats",       # price/m² trends, comparisons → data_query
-    "generate_chart",     # explicit "ارسم/اعمل جراف" → data_query + chart_gen
+    "market_stats",       # price/m² trends, comparisons → chart_gen (trend)
+    "generate_chart",     # explicit "ارسم/اعمل جراف" → the multi-chart phase
     "generate_report",    # long-form analysis → report_gen (deep_synthesis)
     "semantic_search",    # fuzzy lifestyle queries → semantic_search
     "survey_response",    # the user answered the pending survey
@@ -368,8 +368,9 @@ def _compact_tool_output(output: dict[str, Any]) -> dict[str, Any]:
             }
             for i in items[:4]
         ]
-    elif kind in ("stats_search", "chart_gen", "data_query"):
+    elif kind in ("stats_search", "chart_gen", "queries"):
         compact["title"] = data.get("title")
+        compact["x_y"] = (data.get("x"), data.get("y"))
         compact["series_summary"] = data.get("summary") or data.get("rows")
         points = data.get("points") or data.get("series")
         if isinstance(points, list):
@@ -381,6 +382,7 @@ def _compact_tool_output(output: dict[str, Any]) -> dict[str, Any]:
         ]
     elif kind == "report_gen":
         compact["title"] = data.get("title")
+        compact["phase"] = data.get("phase")
     return compact
 
 
@@ -462,6 +464,148 @@ def build_survey_messages(
     ]
 
 
+# ---------------------------------------------------------------------------
+# Chart-call planning & repair (the tool-call feedback loop)
+# ---------------------------------------------------------------------------
+
+CHART_PLANNING_SYSTEM_PROMPT = """\
+You plan chart calls for an Egyptian real-estate assistant. Each chart \
+is a JSON object:
+
+{"x": <dimension>, "y": <measure>, "type": <chart type>, "filters": {…}, \
+"title": <optional>}
+
+- x (dimension): one of month, city, compound, governorate, \
+property_type, price_band, delivery_year, finishing, size_m2.
+- y (measure): one of avg_price_per_m2, count, price_egp. y can NEVER \
+be the same as x.
+- Valid (x, y) pairs only: (month, avg_price_per_m2); (city|compound|\
+governorate|property_type, avg_price_per_m2); (city|compound|\
+governorate|property_type|price_band|delivery_year|finishing, count); \
+(size_m2, price_egp).
+- type: one of bar, hbar, line, area, scatter, pie, doughnut. Scatter \
+only fits (size_m2, price_egp); line/area fit time trends; pie/\
+doughnut fit shares of a whole; bar/hbar fit comparisons.
+- filters: any of price_min, price_max (EGP integers), property_type \
+(list), compounds, cities, governorates (lists of names), bedrooms_min, \
+bedrooms_max, bathrooms_min, bathrooms_max, size_min_m2, size_max_m2, \
+finishing (list), delivery_year_min, delivery_year_max, resale \
+(true/false), payment_scheme (list). Values must be literal (no \
+expressions). The session's known criteria apply automatically — only \
+add filters the user explicitly asked for.
+- months: optional integer 3-24 (month series only).
+
+Reply with ONLY a JSON object: {"charts": [<call>, ...]} — one call per \
+chart the user asked for, at most {max_charts}. If the user asked for \
+no chart, reply {"charts": []}."""
+
+
+def build_chart_planning_messages(
+    message: str,
+    criteria_known: str,
+    *,
+    max_charts: int,
+) -> list[dict[str, str]]:
+    """Ask the model to propose the turn's chart calls (the tool-call
+    planning hop of the feedback loop)."""
+    return [
+        {
+            "role": "system",
+            "content": CHART_PLANNING_SYSTEM_PROMPT.replace(
+                "{max_charts}", str(max_charts)
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Known criteria: {criteria_known or '{}'}\n"
+                f"User message: {message}"
+            ),
+        },
+    ]
+
+
+CHART_REPAIR_SYSTEM_PROMPT = """\
+You fix invalid chart calls for an Egyptian real-estate assistant. You \
+will get one JSON call that failed validation and the list of errors. \
+Return the corrected call as ONLY a JSON object with the same shape:
+
+{"x": <dimension>, "y": <measure>, "type": <chart type>, "filters": {…}, \
+"title": <optional>}
+
+Fix every reported error: x must be a dimension (month, city, compound, \
+governorate, property_type, price_band, delivery_year, finishing, \
+size_m2), y a different column that is a measure (avg_price_per_m2, \
+count, price_egp), the (x, y) pair must have a data source, type must \
+be one of bar, hbar, line, area, scatter, pie, doughnut, and filters \
+must use valid keys with literal values. Keep the user's intent."""
+
+
+def build_chart_repair_messages(
+    call: Any, errors: list[str]
+) -> list[dict[str, str]]:
+    """The error-feedback hop: the invalid call plus its errors, sent
+    back to the model to fix (bounded by the retry budget)."""
+    return [
+        {"role": "system", "content": CHART_REPAIR_SYSTEM_PROMPT},
+        {
+            "role": "user",
+            "content": (
+                f"Invalid call:\n{json.dumps(call, ensure_ascii=False, default=str)}\n\n"
+                f"Validation errors:\n- " + "\n- ".join(errors)
+            ),
+        },
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Report questionnaire (the multi-turn report tool's first leg)
+# ---------------------------------------------------------------------------
+
+REPORT_QUESTIONNAIRE_SYSTEM_PROMPT = """\
+You choose the filter columns a market-report questionnaire should ask \
+about, for an Egyptian real-estate assistant. You will get the user's \
+report request, the criteria already known, and the list of valid \
+filter columns. Reply with ONLY a JSON object:
+
+{"columns": [<column>, ...], "prompt": <one short sentence, the user's \
+language, explaining the questionnaire>}
+
+Rules:
+- columns must come from the valid list, at most {max_questions}.
+- Never re-ask a column the known criteria already answer.
+- Prefer the columns the user's request implies (a location mention → \
+location; a budget mention → price_range).
+- The question VALUES are produced by the system, never by you."""
+
+
+def build_report_questionnaire_messages(
+    message: str,
+    *,
+    known_criteria: list[str],
+    columns: list[str],
+    max_questions: int,
+) -> list[dict[str, str]]:
+    """The model picks which filters to ask about; values come from the
+    database (programmatic, not model-authored)."""
+    return [
+        {
+            "role": "system",
+            "content": REPORT_QUESTIONNAIRE_SYSTEM_PROMPT.replace(
+                "{max_questions}", str(max_questions)
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Valid filter columns: {json.dumps(columns)}\n"
+                f"Already known criteria: {json.dumps(known_criteria)}\n"
+                f"Report request: {message}"
+            ),
+        },
+    ]
+
+
 def build_report_messages(
     user_message: str, data_context: str
 ) -> list[dict[str, str]]:
@@ -478,6 +622,8 @@ def build_report_messages(
 
 
 __all__ = [
+    "CHART_PLANNING_SYSTEM_PROMPT",
+    "CHART_REPAIR_SYSTEM_PROMPT",
     "CHART_TYPES",
     "CRITERIA_SYSTEM_PROMPT",
     "GUARDRAIL_SYSTEM_PROMPT",
@@ -485,15 +631,19 @@ __all__ = [
     "INTENTS",
     "INTENT_LIST_JSON",
     "INTENT_QUESTION_IDS",
+    "REPORT_QUESTIONNAIRE_SYSTEM_PROMPT",
     "REPORT_SYSTEM_PROMPT",
     "SURVEY_SYSTEM_PROMPT",
     "SYNTHESIS_SYSTEM_PROMPT",
+    "build_chart_planning_messages",
+    "build_chart_repair_messages",
     "build_criteria_messages",
     "build_guard_classifier_message",
     "build_guardrail_messages",
     "build_intent_questions",
     "build_intent_state",
     "build_report_messages",
+    "build_report_questionnaire_messages",
     "build_survey_messages",
     "build_synthesis_messages",
 ]

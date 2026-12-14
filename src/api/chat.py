@@ -69,7 +69,7 @@ from src.agent.blocks import (
 from src.agent.graph import AgentGraph
 from src.agent.guardrails import Guardrails
 from src.agent.intent import IntentRouter
-from src.agent.state import AgentState, PHASE_AWAITING_CRITERIA
+from src.agent.state import AgentState
 from src.agent.tools.base import ToolContext
 from src.agent.tools.survey_gen import apply_survey_answers
 from src.api.chat_schemas import (
@@ -461,13 +461,17 @@ async def submit_survey(
     deps: ChatDepsDep,
 ) -> Any:
     """Resume the graph with structured survey answers — the survey
-    block's "one extra round-trip" (§4), metered as a message turn."""
+    block's "one extra round-trip" (§4), metered as a message turn.
+
+    Serves both state machines: the criteria survey (resumes into a
+    property search) and the report tool's questionnaire (resumes into
+    the report generate leg)."""
     identity = deps.identity
 
     # Ownership/phase check first (M4): a session with no pending
     # survey must not consume a messages unit.
     state = await _load_state(deps, str(session_id), identity)
-    if state.phase != PHASE_AWAITING_CRITERIA or not state.pending_survey:
+    if state.pending_survey is None and state.pending_report_survey is None:
         raise ConflictError(
             "No pending survey for this session.",
             details={"session_id": str(session_id)},
@@ -484,20 +488,27 @@ async def submit_survey(
         )
 
     # The structured path carries its own routing: the API knows this
-    # is a survey answer, so the graph skips the Jev call (intent_hint).
+    # is an answer turn, so the graph skips the Jev call (intent_hint).
     # The hint names the *destination* and is computed AFTER applying
     # the answers — answering a pending survey means the user wants the
-    # search it exists to trigger, so the plan resolves to db_search
-    # whenever the answers make the criteria searchable (the same
-    # decision the graph's resume block makes on the free-text path).
+    # action it exists to trigger, so the plan resolves to db_search
+    # whenever the answers make the criteria searchable, and a report
+    # questionnaire always resumes into the report's generate leg.
     # _execute_turn re-applies the answers to its own freshly-loaded
     # state; applying here too is idempotent.
-    apply_survey_answers(state, payload.answers)
-    intent_hint = (
-        "property_search"
-        if state.criteria.is_minimally_searchable()
-        else "chitchat"
-    )
+    is_report_questionnaire = state.pending_report_survey is not None
+    if is_report_questionnaire:
+        from src.agent.tools.report_gen import apply_report_answers
+
+        apply_report_answers(state, payload.answers)
+        intent_hint = "generate_report"
+    else:
+        apply_survey_answers(state, payload.answers)
+        intent_hint = (
+            "property_search"
+            if state.criteria.is_minimally_searchable()
+            else "chitchat"
+        )
     envelope = await _execute_turn(
         deps,
         str(session_id),
@@ -714,22 +725,33 @@ async def _execute_turn(
     state = await _load_state(deps, session_id, identity)
     if survey_answers:
         # Structured answers land directly in the criteria (the same
-        # sanitizer the free-text path uses). The phase/plan transition
-        # stays the *graph's* to make (its resume block requires
-        # phase == awaiting_criteria and a pending survey — pre-clearing
-        # them here would disable it); the graph rewrites the intent to
-        # property_search once the answers make the search runnable.
-        apply_survey_answers(state, survey_answers)
+        # sanitizer the free-text path uses); a pending *report*
+        # questionnaire folds them through its own programmatic mapping
+        # (price_range labels → budget bounds). The phase/plan
+        # transition stays the *graph's* to make; the graph rewrites the
+        # intent to the destination once the answers are in.
+        if state.pending_report_survey is not None:
+            from src.agent.tools.report_gen import apply_report_answers
 
-    # The routing hint for survey answers names the destination and is
-    # decided here (after the answers are applied) so the tool plan is
-    # db_search exactly when the criteria became searchable (C1).
-    if intent_hint is None and survey_answers and state.pending_survey:
-        intent_hint = (
-            "property_search"
-            if state.criteria.is_minimally_searchable()
-            else "chitchat"
-        )
+            apply_report_answers(state, survey_answers)
+        else:
+            apply_survey_answers(state, survey_answers)
+
+    # The routing hint for answers names the destination and is decided
+    # here (after the answers are applied) so the tool plan is exactly
+    # what the answered questionnaire exists to trigger (C1): a
+    # criteria survey resumes into a search when the criteria became
+    # searchable; a report questionnaire always resumes into the
+    # report's generate leg.
+    if intent_hint is None and survey_answers:
+        if state.pending_report_survey is not None:
+            intent_hint = "generate_report"
+        elif state.pending_survey is not None:
+            intent_hint = (
+                "property_search"
+                if state.criteria.is_minimally_searchable()
+                else "chitchat"
+            )
 
     async def _emit(event: str, data: dict[str, Any]) -> None:
         if on_event is not None:

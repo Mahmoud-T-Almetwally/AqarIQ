@@ -37,6 +37,7 @@ ROLE_ASSISTANT = "assistant"
 # The graph's named phases — the values persisted in the state snapshot
 # so a resumed session knows where the conversation stood.
 PHASE_AWAITING_CRITERIA = "awaiting_criteria"
+PHASE_AWAITING_REPORT_INPUT = "awaiting_report_input"
 PHASE_COMPLETE = "complete"
 
 
@@ -172,6 +173,9 @@ class AgentState:
     # The pending survey's questions, replayed to refreshed clients and
     # matched against incoming answers.
     pending_survey: dict[str, Any] | None = None
+    # The report tool's pending questionnaire (the multi-turn report's
+    # first leg): same resume semantics, its own phase marker.
+    pending_report_survey: dict[str, Any] | None = None
     # Artifacts (charts/reports/property carousels) of the last turns,
     # bounded so a long chat cannot grow the snapshot unboundedly.
     artifacts: list[dict[str, Any]] = field(default_factory=list)
@@ -225,6 +229,7 @@ class AgentState:
             "criteria": self.criteria.model_dump(),
             "phase": self.phase,
             "pending_survey": self.pending_survey,
+            "pending_report_survey": self.pending_report_survey,
             "artifacts": list(self.artifacts),
             "seq": self.seq,
         }
@@ -257,6 +262,7 @@ class AgentState:
             criteria=criteria,
             phase=snapshot.get("phase") or PHASE_COMPLETE,
             pending_survey=snapshot.get("pending_survey"),
+            pending_report_survey=snapshot.get("pending_report_survey"),
             artifacts=[
                 a for a in snapshot.get("artifacts", []) if isinstance(a, dict)
             ],
@@ -275,6 +281,7 @@ __all__ = [
     "Criteria",
     "HistoryMessage",
     "PHASE_AWAITING_CRITERIA",
+    "PHASE_AWAITING_REPORT_INPUT",
     "PHASE_COMPLETE",
     "ROLE_ASSISTANT",
     "ROLE_USER",

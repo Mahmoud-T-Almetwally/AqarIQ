@@ -1,6 +1,8 @@
 """Tests for the report tool's within-the-file artifacts: markers →
 ```chart fences / tables, the data appendix, and the chart blocks the
-graph streams alongside the report block."""
+graph streams alongside the report block (the gather shapes are the
+query engine's dataset dicts — the report performs its queries
+intrinsically)."""
 
 from __future__ import annotations
 
@@ -15,40 +17,33 @@ from src.agent.tools.report_gen import (
 )
 
 DATA = {
-    "stats": {
+    # The month × avg_price_per_m2 dataset (queries.run_query shape).
+    "trend": {
+        "kind": "timeseries",
         "title": "Avg EGP/m² — New Cairo (all types)",
+        "labels": ["2026-01", "2026-02"],
         "series": [
-            {
-                "location": {"compound": "Madinty"},
-                "property_type": "all",
-                "points": [
-                    {"stat_month": "2026-01", "avg_price_per_m2": 50000},
-                    {"stat_month": "2026-02", "avg_price_per_m2": 52000},
-                ],
-            }
+            {"label": "New Cairo", "data": [50.0, 52.0]},
         ],
-        "summary": [
-            {"location": "Madinty", "points": [
-                {"month": "2026-02", "avg_price_per_m2": 52000}
-            ]}
-        ],
-        "summary_rows": [
-            {
-                "location": "Madinty",
-                "property_type": "all",
-                "stat_month": "2026-02",
-                "avg_price_per_m2": 52000,
-                "listing_count": 9,
-            }
-        ],
+        "unit": "EGP/m² (thousands)",
+        "summary": {"series": [{"label": "New Cairo", "latest": 52.0}]},
+    },
+    # The price_band × count dataset.
+    "bands": {
+        "kind": "categorical",
+        "labels": ["0-1m", "2.5m-5m", "5m-10m"],
+        "series": [{"label": "Properties", "data": [3.0, 5.0, 2.0]}],
+        "unit": "properties",
+        "summary": {"by_price_band": {"0-1m": 3.0, "2.5m-5m": 5.0,
+                                      "5m-10m": 2.0}},
     },
     "price_stats": {
         "min_price": "900000",
         "max_price": "12000000",
         "avg_price_per_m2": "22500",
     },
-    "bands": {"0-1m": 3, "2.5m-5m": 5, "5m-10m": 2},
     "total": 42,
+    "filters": {},
 }
 
 
@@ -71,17 +66,30 @@ class TestBuildArtifacts:
             "2026-01",
             "2026-02",
         ]
+        assert charts["trend"]["config"]["data"]["datasets"][0]["label"] == (
+            "New Cairo"
+        )
         assert charts["bands"]["config"]["type"] == "bar"
+        assert charts["bands"]["config"]["data"]["labels"] == [
+            "0-1m", "2.5m-5m", "5m-10m",
+        ]
 
     def test_no_charts_without_data(self):
-        assert build_report_charts({"stats": None, "bands": None}) == {}
+        assert build_report_charts({"trend": None, "bands": None}) == {}
 
-    def test_tables_from_price_stats_and_summary(self):
+    def test_empty_datasets_produce_no_charts(self):
+        assert build_report_charts(
+            {"trend": {"empty": True}, "bands": {"empty": True}}
+        ) == {}
+
+    def test_tables_from_price_stats_and_bands(self):
         tables = build_report_tables(DATA)
         assert "price_stats" in tables
         assert "| min_price | 900000 |" in tables["price_stats"]
+        # The summary table is the price distribution (bands summary).
         assert "summary" in tables
-        assert "Madinty" in tables["summary"]
+        assert "0-1m" in tables["summary"]
+        assert "2.5m-5m" in tables["summary"]
 
 
 class TestAssembleReport:
@@ -99,7 +107,9 @@ class TestAssembleReport:
         # trend placed by the writer; bands (unused) appended once —
         # and the placed chart is not duplicated into the appendix.
         assert assembled.count("```chart") == 2
-        assert assembled.count('"title":"Avg EGP/m² — New Cairo (all types)"') == 1
+        assert assembled.count(
+            '"title":"Avg EGP/m² — New Cairo (all types)"'
+        ) == 1
 
     def test_unused_artifacts_land_in_appendix(self):
         charts = build_report_charts(DATA)

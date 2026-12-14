@@ -104,6 +104,14 @@ jobs:
       - name: Unit tests
         run: python -m pytest
 
+      # Real-LLM scenario tests (tests/integration): skipped unless the
+      # repo has the GEMINI_API_KEY secret — add the secret to run the
+      # chart-planning / repair / report scenarios against the live API.
+      - name: LLM scenario tests (optional)
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python -m pytest tests/integration -m llm -rs
+
       - name: Offline smoke (app factory, /health, migration render)
         env:
           PYTHONPATH: .

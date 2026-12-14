@@ -297,7 +297,7 @@ class TestFacets:
         assert set(facets) == {
             "property_type", "bedrooms", "bathrooms", "price_band",
             "delivery_year", "finishing", "completion_status", "compound",
-            "governorate",
+            "governorate", "city",
         }
 
     def test_facets_compile(self):

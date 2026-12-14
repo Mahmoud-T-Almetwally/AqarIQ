@@ -33,6 +33,7 @@ from src.agent.state import (
     AgentState,
     Criteria,
     PHASE_AWAITING_CRITERIA,
+    PHASE_AWAITING_REPORT_INPUT,
 )
 from src.agent.tools.base import TOOL_REGISTRY, ToolContext
 from src.agent.tools.survey_gen import apply_survey_answers, detect_language
@@ -434,12 +435,27 @@ class FakePool:
 
     ``decide`` answers the intent-routing question set the way a real
     decision model would (heuristic classification → typed answers);
-    ``chat`` answers the guardrail screen with a benign label and the
-    utility criteria extraction with a scripted slot set.
+    ``chat`` answers every utility prompt by its system-prompt marker:
+    the guardrail screen (label), the utility criteria extraction
+    (slots), chart-call planning (``chart_plans``), chart-call repair
+    (``repairs``) and the report questionnaire (``questionnaire_columns``)
+    — the same dispatch the real prompts are distinguishable by.
     """
 
-    def __init__(self, responses: list[str] | None = None):
+    def __init__(
+        self,
+        responses: list[str] | None = None,
+        *,
+        chart_plans: list[dict] | None = None,
+        repairs: list[dict] | None = None,
+        questionnaire_columns: list[str] | None = None,
+    ):
         self.responses = list(responses or [])
+        self.chart_plans = list(chart_plans or [])
+        self.repairs = list(repairs or [])
+        self.questionnaire_columns = list(
+            questionnaire_columns or ["location", "price_range"]
+        )
         self.calls: list[dict[str, Any]] = []
 
     async def chat(self, messages, *, task="chat_synthesis", **kwargs):
@@ -452,6 +468,46 @@ class FakePool:
                 content="BENIGN", model="prompt-guard", provider="groq"
             )
         if task == "utility_json":
+            system = messages[0]["content"] if messages else ""
+            if "You plan chart calls" in system:
+                plan = (
+                    self.chart_plans.pop(0)
+                    if self.chart_plans
+                    else {
+                        "charts": [
+                            {
+                                "x": "month", "y": "avg_price_per_m2",
+                                "type": "line", "filters": {},
+                            }
+                        ]
+                    }
+                )
+                return LLMResponse(
+                    content=json.dumps(plan),
+                    model="gpt-oss-20b",
+                    provider="groq",
+                )
+            if "You fix invalid chart calls" in system:
+                repaired = self.repairs.pop(0) if self.repairs else {
+                    "x": "month", "y": "avg_price_per_m2",
+                    "type": "line", "filters": {},
+                }
+                return LLMResponse(
+                    content=json.dumps(repaired),
+                    model="gpt-oss-20b",
+                    provider="groq",
+                )
+            if "You choose the filter columns" in system:
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "columns": self.questionnaire_columns,
+                            "prompt": "Pick your filters:",
+                        }
+                    ),
+                    model="gpt-oss-20b",
+                    provider="groq",
+                )
             # Criteria slot extraction (search intents only).
             user_text = next(
                 (
@@ -754,9 +810,11 @@ class TestIdentity:
 
 
 class TestRegistry:
-    def test_all_seven_tools_registered(self):
+    def test_registry_has_the_six_tools(self):
+        # data_query is gone by design (the rewrite's tool-call
+        # contract): chart/report/survey tools query intrinsically.
         assert set(TOOL_REGISTRY) == {
-            "db_search", "data_query", "stats_search", "chart_gen",
+            "db_search", "stats_search", "chart_gen",
             "report_gen", "semantic_search", "survey_gen",
         }
 
@@ -887,7 +945,9 @@ class TestGraphLiveEvents:
 
     async def test_quota_gate_refuses_report_conversationally(self):
         """pre_tool_hook raising RateLimitExceededError converts into a
-        text block + quota_exceeded tool event, not an exception."""
+        text block + quota_exceeded tool event, not an exception. The
+        gate fires on the report tool's *generate* leg — a report
+        already in the session makes this turn an edit (regeneration)."""
         from src.core.exceptions import RateLimitExceededError
 
         class _ReportPool(FakePool):
@@ -932,6 +992,7 @@ class TestGraphLiveEvents:
             pre_tool_hook=gate,
         )
         state = AgentState(session_id="s")
+        state.remember_artifact({"type": "report", "md": "# previous"})
         turn = await graph.run_turn(
             _context(pool), state, "generate a market report for New Cairo"
         )
@@ -990,3 +1051,404 @@ class TestGraphLiveEvents:
         )
         assert "fake-model" in turn.models_used
         assert turn.llm_calls >= 1
+
+
+# ---------------------------------------------------------------------------
+# The chart phase: planning, multi-chart, and the error-feedback loop
+# ---------------------------------------------------------------------------
+
+
+class _ChartDBRepo:
+    """Stats fake: one New Cairo series + type facet + scatter page."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def series(self, **kwargs):
+        return [
+            {
+                "location": {"governorate": "Cairo", "city": "New Cairo",
+                             "compound": None},
+                "property_type": "all",
+                "points": [
+                    {"stat_month": "2026-01", "avg_price_per_m2": 50000,
+                     "listing_count": 10},
+                    {"stat_month": "2026-02", "avg_price_per_m2": 52000,
+                     "listing_count": 12},
+                ],
+            }
+        ]
+
+    async def summary(self, **kwargs):
+        return []
+
+    async def search(self, filters):
+        return (
+            [{"id": 1, "property_type": "apartment",
+              "price_egp": "4500000", "size_m2": "120"}],
+            1,
+        )
+
+    async def count(self, filters):
+        return 1
+
+    async def facets(self, filters):
+        return {
+            "property_type": [("apartment", 120), ("villa", 60)],
+            "price_band": [("1m-2.5m", 8), ("2.5m-5m", 4)],
+        }
+
+    async def price_stats(self, filters):
+        return {"avg_price": "4500000"}
+
+
+class _ChartDBLocations:
+    def __init__(self, _session=None):
+        pass
+
+    async def autocomplete(self, query, *, limit=10):
+        return [
+            {"id": 7, "name_normalized": "new_cairo", "score": 0.95,
+             "compound": None, "city": "New Cairo", "governorate": "Cairo"},
+        ][:limit]
+
+
+class _ChartDBSessionFactory:
+    def __call__(self):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+
+@pytest.fixture
+def chart_db(monkeypatch):
+    """A fake database behind the chart phase (stats + facets)."""
+    import src.agent.tools.stats_search as stats_module
+    import src.db.repositories.locations as loc_module
+    import src.db.repositories.market_stats as ms_module
+    import src.db.repositories.properties as props_module
+
+    monkeypatch.setattr(ms_module, "MarketStatsRepository", _ChartDBRepo)
+    monkeypatch.setattr(props_module, "PropertiesRepository", _ChartDBRepo)
+    monkeypatch.setattr(loc_module, "LocationsRepository", _ChartDBLocations)
+    monkeypatch.setattr(stats_module, "LocationsRepository", _ChartDBLocations)
+    return _ChartDBSessionFactory()
+
+
+class TestChartPhase:
+    async def test_multi_chart_request_plans_and_executes_each(
+        self, chart_db
+    ):
+        """Two requested charts → two chart blocks, one planning call
+        (the tool is callable as many times as the request needs)."""
+        pool = FakePool(
+            chart_plans=[
+                {
+                    "charts": [
+                        {"x": "month", "y": "avg_price_per_m2",
+                         "type": "line", "filters": {}},
+                        {"x": "property_type", "y": "count",
+                         "type": "bar", "filters": {}},
+                    ]
+                }
+            ]
+        )
+        graph = AgentGraph(
+            intent_router=IntentRouter(pool), guardrails=Guardrails(pool)
+        )
+        state = AgentState(session_id="s")
+        turn = await graph.run_turn(
+            _context(pool, chart_db), state,
+            "ارسم جرافين: متوسط سعر المتر وعدد الوحدات حسب النوع",
+        )
+        charts = [b for b in turn.blocks if b["type"] == "chart"]
+        assert len(charts) == 2
+        assert charts[0]["config"]["type"] == "line"
+        assert charts[1]["config"]["type"] == "bar"
+        assert charts[1]["config"]["data"]["labels"] == [
+            "apartment", "villa",
+        ]
+        # One planning hop + one synthesis hop.
+        assert turn.llm_calls >= 2
+
+    async def test_error_feedback_loop_repairs_and_hides_the_error(
+        self, chart_db
+    ):
+        """A misused call (y == x, unknown type) is sent back to the
+        model, fixed, and executed — the client sees the repaired
+        chart, never the error."""
+        pool = FakePool(
+            chart_plans=[
+                {
+                    "charts": [
+                        {"x": "month", "y": "month",
+                         "type": "histogram", "filters": {}},
+                    ]
+                }
+            ],
+            repairs=[
+                {"x": "month", "y": "avg_price_per_m2",
+                 "type": "line", "filters": {}},
+            ],
+        )
+        graph = AgentGraph(
+            intent_router=IntentRouter(pool), guardrails=Guardrails(pool)
+        )
+        state = AgentState(session_id="s")
+        turn = await graph.run_turn(
+            _context(pool, chart_db), state, "ارسم جراف للأسعار",
+        )
+        # The repair hop happened exactly once.
+        repair_calls = [
+            c for c in pool.calls
+            if c["task"] == "utility_json"
+            and any(
+                "You fix invalid chart calls" in m.get("content", "")
+                for m in c["messages"]
+            )
+        ]
+        assert len(repair_calls) == 1
+        # The client sees exactly one, valid chart — no error text.
+        charts = [b for b in turn.blocks if b["type"] == "chart"]
+        assert len(charts) == 1
+        assert charts[0]["config"]["type"] == "line"
+        assert not any(
+            "error" in str(b.get("md", "")).lower()
+            for b in turn.blocks if b["type"] == "text"
+        )
+
+    async def test_repair_budget_exhausted_falls_to_best_effort(
+        self, chart_db
+    ):
+        """The retry limit: after agent_tool_repair_max_attempts bad
+        repairs the best-effort floor substitutes defaults — still a
+        chart, still no error to the client, no infinite loop."""
+        pool = FakePool(
+            chart_plans=[
+                {
+                    "charts": [
+                        {"x": "month", "y": "month",
+                         "type": "histogram", "filters": {}},
+                    ]
+                }
+            ],
+            repairs=[
+                {"x": "month", "y": "month", "type": "line",
+                 "filters": {}},          # still invalid (y == x)
+                {"x": "month", "y": "month", "type": "line",
+                 "filters": {}},          # still invalid
+            ],
+        )
+        graph = AgentGraph(
+            intent_router=IntentRouter(pool), guardrails=Guardrails(pool)
+        )
+        state = AgentState(session_id="s")
+        turn = await graph.run_turn(
+            _context(pool, chart_db), state, "ارسم جراف للأسعار",
+        )
+        repair_calls = [
+            c for c in pool.calls
+            if c["task"] == "utility_json"
+            and any(
+                "You fix invalid chart calls" in m.get("content", "")
+                for m in c["messages"]
+            )
+        ]
+        # The budget (2) bounded the loop.
+        assert len(repair_calls) == 2
+        charts = [b for b in turn.blocks if b["type"] == "chart"]
+        assert len(charts) == 1  # the floor delivered a chart anyway
+        assert charts[0]["config"]["type"] == "line"
+
+    async def test_market_stats_turn_runs_the_canonical_chart(
+        self, chart_db
+    ):
+        """market_stats → one chart_gen leg with the default trend call
+        (no planning hop: the decision is deterministic)."""
+        pool = FakePool()
+        graph = AgentGraph(
+            intent_router=IntentRouter(pool), guardrails=Guardrails(pool)
+        )
+        state = AgentState(session_id="s")
+        state.criteria.merge({"cities": ["New Cairo"]})
+        turn = await graph.run_turn(
+            _context(pool, chart_db), state,
+            "متوسط أسعار المتر في القاهرة الجديدة",
+        )
+        charts = [b for b in turn.blocks if b["type"] == "chart"]
+        assert len(charts) == 1
+        assert charts[0]["config"]["type"] == "line"
+        # The session criteria rode as the filter base (locations
+        # resolved through the fake autocomplete).
+        assert charts[0]["config"]["data"]["labels"] == [
+            "2026-01", "2026-02",
+        ]
+        # No chart planning hop was spent on a deterministic leg.
+        planning_calls = [
+            c for c in pool.calls
+            if c["task"] == "utility_json"
+            and any(
+                "You plan chart calls" in m.get("content", "")
+                for m in c["messages"]
+            )
+        ]
+        assert planning_calls == []
+
+
+# ---------------------------------------------------------------------------
+# The report tool's multi-turn flow (questionnaire → answers → generate)
+# ---------------------------------------------------------------------------
+
+
+class _ReportDBRepo(_ChartDBRepo):
+    async def create_report(self, *, session_id, user_key, title, markdown):
+        return 11
+
+
+@pytest.fixture
+def report_db(monkeypatch):
+    import src.agent.tools.stats_search as stats_module
+    import src.db.repositories.chat as chat_module
+    import src.db.repositories.locations as loc_module
+    import src.db.repositories.market_stats as ms_module
+    import src.db.repositories.properties as props_module
+
+    monkeypatch.setattr(ms_module, "MarketStatsRepository", _ReportDBRepo)
+    monkeypatch.setattr(props_module, "PropertiesRepository", _ReportDBRepo)
+    monkeypatch.setattr(loc_module, "LocationsRepository", _ChartDBLocations)
+    monkeypatch.setattr(stats_module, "LocationsRepository", _ChartDBLocations)
+    monkeypatch.setattr(chat_module, "ChatRepository", _ReportDBRepo)
+    return _ChartDBSessionFactory()
+
+
+class TestReportFlow:
+    async def test_first_turn_is_always_the_questionnaire(self, report_db):
+        pool = FakePool(
+            responses=[
+                "# New Cairo market report\n\n## Market overview\n\n"
+                "Overview text long enough to pass the minimum.\n\n"
+                "## Price analysis\n\n{{chart:trend}}\n\n"
+                "## Takeaways\n\nTakeaway text, also long enough."
+            ],
+            questionnaire_columns=["location", "price_range"],
+        )
+        graph = AgentGraph(
+            intent_router=IntentRouter(pool), guardrails=Guardrails(pool)
+        )
+        state = AgentState(session_id="s")
+        turn = await graph.run_turn(
+            _context(pool, report_db), state, "اعمل تقرير عن السوق",
+        )
+        surveys = [b for b in turn.blocks if b["type"] == "survey"]
+        assert len(surveys) == 1
+        # The questionnaire parks itself in the state for the resume.
+        assert state.phase == PHASE_AWAITING_REPORT_INPUT
+        assert state.pending_report_survey is not None
+        # The values are programmatic (static floors here: no facet
+        # city values in the fake DB beyond property_type) — the
+        # price_range options are the fixed bounds.
+        price_q = next(
+            q for q in surveys[0]["questions"]
+            if q["key"] == "price_range"
+        )
+        assert "2.5M – 5M EGP" in price_q["options"]
+
+    async def test_answers_resume_into_the_generate_leg(self, report_db):
+        pool = FakePool(
+            responses=[
+                "# Market report\n\n## Market overview\n\n"
+                "Overview text long enough to pass the minimum length "
+                "check for a report.\n\n## Price analysis\n\n"
+                "{{chart:trend}}\n\n{{chart:bands}}\n\n## Takeaways\n\n"
+                "Takeaway text, comfortably long enough."
+            ],
+            questionnaire_columns=["location", "price_range"],
+        )
+        graph = AgentGraph(
+            intent_router=IntentRouter(pool), guardrails=Guardrails(pool)
+        )
+        state = AgentState(session_id="s")
+
+        # Turn 1: the questionnaire.
+        await graph.run_turn(
+            _context(pool, report_db), state, "generate a market report",
+        )
+        assert state.phase == PHASE_AWAITING_REPORT_INPUT
+
+        # Turn 2: the user answers (the structured payload shape).
+        turn2 = await graph.run_turn(
+            _context(pool, report_db), state,
+            json.dumps({"price_range": "2.5M – 5M EGP",
+                        "location": ["New Cairo"]}),
+        )
+        reports = [b for b in turn2.blocks if b["type"] == "report"]
+        assert len(reports) == 1
+        assert reports[0]["md"].startswith("# Market report")
+        # Charts embedded in the file stream as live chart blocks.
+        charts = [b for b in turn2.blocks if b["type"] == "chart"]
+        assert len(charts) == 2
+        # The questionnaire's answers narrowed the report's filters.
+        assert state.criteria.budget_max_egp == 5_000_000
+        assert state.criteria.cities == ["New Cairo"]
+        assert state.phase == "complete"
+        assert state.pending_report_survey is None
+
+    async def test_edit_turn_regenerates_without_a_questionnaire(
+        self, report_db
+    ):
+        pool = FakePool(
+            responses=[
+                "# First report\n\n## Market overview\n\n"
+                "Overview text long enough to pass the minimum length "
+                "check for a report body, describing the New Cairo "
+                "market window in plain analyst prose.\n\n"
+                "## Price analysis\n\n{{chart:trend}}\n\n"
+                "## Takeaways\n\nLong enough text for the check.",
+                "# Second report\n\n## Market overview\n\n"
+                "Overview text long enough to pass the minimum length "
+                "check for a report body, describing the villa segment "
+                "in plain analyst prose this time.\n\n"
+                "## Price analysis\n\n{{chart:trend}}\n\n"
+                "## Takeaways\n\nLong enough text for the check.",
+                "# Second report\n\n## Market overview\n\n"
+                "Overview text long enough to pass the minimum length "
+                "check for a report body, describing the villa segment "
+                "in plain analyst prose this time.\n\n"
+                "## Price analysis\n\n{{chart:trend}}\n\n"
+                "## Takeaways\n\nLong enough text for the check.",
+            ],
+            questionnaire_columns=["location", "price_range"],
+        )
+        graph = AgentGraph(
+            intent_router=IntentRouter(pool), guardrails=Guardrails(pool)
+        )
+        state = AgentState(session_id="s")
+
+        await graph.run_turn(
+            _context(pool, report_db), state, "report please",
+        )
+        assert state.phase == PHASE_AWAITING_REPORT_INPUT
+        await graph.run_turn(
+            _context(pool, report_db), state,
+            json.dumps({"location": ["New Cairo"]}),
+        )
+        reports = [b for b in state.artifacts if b.get("type") == "report"]
+        assert reports
+
+        # A later report request is an edit: regenerate directly.
+        turn3 = await graph.run_turn(
+            _context(pool, report_db), state,
+            "regenerate the report for villas under 10M",
+        )
+        assert not any(
+            b["type"] == "survey" for b in turn3.blocks
+        ), "edit turns skip the questionnaire"
+        reports3 = [b for b in turn3.blocks if b["type"] == "report"]
+        assert len(reports3) == 1
+        assert reports3[0]["md"].startswith("# Second report")
+        # The new request's criteria narrowed the session.
+        assert state.criteria.property_types == ["villa"]
