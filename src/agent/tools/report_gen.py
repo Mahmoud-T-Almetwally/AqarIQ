@@ -5,23 +5,43 @@ The expensive tool: long-form analysis on the ``deep_synthesis`` chain
 Agent-LLM.md §4), which is why report *generation* carries the tightest
 per-user daily cap (``rate_limit_reports_per_day``).
 
-Pipeline per request:
+The rewrite delivers the graph spec literally: the report is a
+``.md`` **file** whose data queries and chart generation happen
+*within the file*. Pipeline per request:
 
-1. Gather the data context — stats slice (stats_search) + price stats
-   over the current filters (db_search's filter set) — all precomputed,
-   Redis-cached reads (§4: stats-first, never ad-hoc GROUP BY).
-2. One ``deep_synthesis`` call writes the Markdown report.
-3. Persist to ``chat_reports`` (migration 0006) so the download is
-   quota-checked, repeatable and survives restarts — a report is
-   referenced by id, not regenerated per click.
+1. **Gather** — run the data queries for the session's criteria:
+   the ``avg_price_per_m2`` market-stats series, price statistics over
+   the filter set, the price distribution and the total match count
+   (all precomputed, Redis-cached reads; stats-first, never ad-hoc
+   ``GROUP BY``).
+2. **Charts** — build the Chart.js configs from those datasets with the
+   chart tool's registry (a trend line, a price-band bar; pure
+   builders, no LLM).
+3. **Write** — one ``deep_synthesis`` call writes the Markdown narrative
+   with the real data as its only citable source. The prompt allows
+   *markers* — ``{{chart:trend}}``, ``{{chart:bands}}``,
+   ``{{table:price_stats}}``, ``{{table:summary}}`` — the writer places
+   where a chart or table belongs.
+4. **Assemble** — the tool replaces every marker with the real artifact:
+   a fenced ```` ```chart ```` block carrying the Chart.js JSON (the
+   file is self-contained: open it anywhere, the chart data rides
+   inside), or a markdown table of the queried numbers. Markers the
+   writer did not use land in a "Data appendix" section so the file
+   always carries the full evidence.
+5. **Persist** — store in ``chat_reports`` (migration 0006) so the
+   download is quota-checked, repeatable and survives restarts; a
+   report is referenced by id, not regenerated per click.
 
-The tool returns the report block payload (markdown + report id); the
-API layer mints the download link after checking the download quota.
+The tool returns the report block payload (markdown + report id) plus
+the chart configs (``charts``) — the graph streams those as live chart
+blocks ahead of the report block, so the browser renders interactive
+charts while the downloaded ``.md`` keeps its embedded copies.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from typing import Any
 from collections.abc import Mapping
@@ -41,11 +61,22 @@ TOOL_NAME = "report_gen"
 MAX_REPORT_CHARS = 60_000
 MIN_REPORT_CHARS = 200
 
+# The marker vocabulary the writer may place (at most once each); the
+# assembler replaces them with real artifacts.
+CHART_MARKERS = ("trend", "bands")
+TABLE_MARKERS = ("price_stats", "summary")
+_ALL_MARKERS = tuple(
+    f"{{{{{kind}}}}}" for kind in (*CHART_MARKERS, *TABLE_MARKERS)
+)
+_MARKER_RE = re.compile(r"\{\{\s*(chart|table):(\w+)\s*\}\}")
+
 
 def build_data_context(
     stats_result: Mapping[str, Any] | None,
     price_stats: Mapping[str, Any] | None,
     total_matches: int | None,
+    *,
+    bands: Mapping[str, Any] | None = None,
 ) -> str:
     """Compact JSON data context for the report prompt (bounded)."""
     context: dict[str, Any] = {}
@@ -59,6 +90,8 @@ def build_data_context(
         context["price_statistics"] = {
             k: v for k, v in price_stats.items() if v is not None
         }
+    if bands:
+        context["price_distribution"] = dict(bands)
     if total_matches is not None:
         context["matching_properties"] = total_matches
     return json.dumps(context, ensure_ascii=False, default=str)[:8000]
@@ -66,17 +99,47 @@ def build_data_context(
 
 async def gather_report_data(
     context: ToolContext, state: AgentState
-) -> tuple[Mapping[str, Any] | None, Mapping[str, Any] | None, int | None]:
-    """Stats-first data gathering for the report (no ad-hoc SQL)."""
+) -> dict[str, Any]:
+    """Stats-first data gathering for the report (no ad-hoc SQL).
+
+    Returns the pieces the report needs: the stats query result (title,
+    series, summary), price statistics over the filter set, the price
+    distribution and the total match count. Reuses a same-turn
+    ``data_query``/``stats_search`` result when one exists.
+    """
+    from src.agent.tools.data_query import data_query
     from src.agent.tools.db_search import build_filters
-    from src.agent.tools.stats_search import stats_search
     from src.db.repositories.properties import PropertiesRepository
 
     stats_result: Mapping[str, Any] | None = context.shared.get("last_stats")
-    if stats_result is None and context.session_factory is not None:
-        stats_result = await stats_search(context, state, {})
+    if stats_result is None:
+        query = await data_query(context, state, {"query": {"metric": "avg_price_per_m2"}})
+        stats_result = {
+            "title": query.get("title"),
+            "series": (
+                [
+                    {
+                        "location": {"compound": s.get("label")},
+                        "property_type": "all",
+                        "points": [
+                            {"stat_month": m, "avg_price_per_m2": v * 1000}
+                            for m, v in zip(
+                                query["dataset"].get("labels") or [],
+                                (s.get("data") or []),
+                            )
+                        ],
+                    }
+                    for s in query["dataset"].get("series") or []
+                ]
+            ),
+            "summary": query.get("summary"),
+            "summary_rows": [],
+        }
+        if not stats_result.get("summary"):
+            stats_result = None if not stats_result["series"] else stats_result
 
     price_stats: Mapping[str, Any] | None = None
+    bands: Mapping[str, Any] | None = None
     total: int | None = context.shared.get("last_total")
     if context.session_factory is not None:
         filters = build_filters(state.criteria.model_dump())
@@ -89,7 +152,17 @@ async def gather_report_data(
             price_stats = await repo.price_stats(filters)
             if total is None:
                 total = await repo.count(filters)
-    return stats_result, price_stats, total
+        bands_result = await data_query(
+            context, state, {"query": {"metric": "price_bands"}}
+        )
+        bands = (bands_result.get("summary") or {}).get("bands")
+
+    return {
+        "stats": stats_result,
+        "price_stats": price_stats,
+        "bands": bands,
+        "total": total,
+    }
 
 
 async def generate_report_markdown(
@@ -137,6 +210,231 @@ def _report_title(markdown: str, fallback: str) -> str:
     return fallback
 
 
+# ---------------------------------------------------------------------------
+# Marker assembly: charts & tables within the .md file
+# ---------------------------------------------------------------------------
+
+
+def build_report_charts(
+    data: Mapping[str, Any]
+) -> dict[str, dict[str, Any]]:
+    """The report's chart configs, keyed by marker name.
+
+    Pure chart-tool builders over the gathered datasets: ``trend`` (the
+    avg EGP/m² line) and ``bands`` (the price distribution bar). Charts
+    the data cannot support are simply absent — the writer's marker then
+    lands in the appendix only if the artifact exists.
+    """
+    from src.agent.tools.chart_gen import (
+        line_chart_config,
+    )
+
+    charts: dict[str, dict[str, Any]] = {}
+    stats_result = data.get("stats")
+    if isinstance(stats_result, Mapping):
+        series = stats_result.get("series") or []
+        month_keys: list[str] = []
+        for entry in series:
+            for point in entry.get("points") or []:
+                month = point.get("stat_month")
+                if month and month not in month_keys:
+                    month_keys.append(month)
+        month_keys.sort()
+        if month_keys:
+            datasets: list[dict[str, Any]] = []
+            for entry in series:
+                location = entry.get("location") or {}
+                name = (
+                    location.get("compound")
+                    or location.get("city")
+                    or location.get("governorate")
+                    or "Market"
+                )
+                ptype = entry.get("property_type")
+                label = f"{name} · {ptype}" if ptype and ptype != "all" else name
+                by_month = {
+                    p.get("stat_month"): p.get("avg_price_per_m2")
+                    for p in entry.get("points") or []
+                }
+                values: list[float | None] = []
+                for month in month_keys:
+                    raw = by_month.get(month)
+                    try:
+                        values.append(round(float(raw) / 1000, 2) if raw else None)
+                    except (TypeError, ValueError):
+                        values.append(None)
+                datasets.append({"label": label, "data": values})
+            title = str(stats_result.get("title") or "Avg EGP/m²")
+            config = line_chart_config(title, month_keys, datasets)
+            charts["trend"] = {"title": title, "config": config}
+
+    bands = data.get("bands")
+    if isinstance(bands, Mapping) and bands:
+        from src.agent.tools.chart_gen import bar_chart_config
+
+        labels = [str(k) for k in bands]
+        band_values: list[float] = [
+            float(v)
+            for v in bands.values()
+            if isinstance(v, (int, float))
+        ]
+        total = data.get("total")
+        title = (
+            f"Price distribution — {total} matching properties"
+            if total is not None
+            else "Price distribution"
+        )
+        config = bar_chart_config(title, labels, band_values)
+        charts["bands"] = {"title": title, "config": config}
+    return charts
+
+
+def _md_table(rows: list[list[Any]], headers: list[str]) -> str:
+    """A markdown table from rows (``|``-delimited, header + rule)."""
+    def cell(value: Any) -> str:
+        return str(value if value is not None else "—")
+
+    lines = [
+        "| " + " | ".join(headers) + " |",
+        "| " + " | ".join("---" for _ in headers) + " |",
+    ]
+    for row in rows:
+        lines.append("| " + " | ".join(cell(v) for v in row) + " |")
+    return "\n".join(lines)
+
+
+def build_report_tables(
+    data: Mapping[str, Any]
+) -> dict[str, str]:
+    """The report's data tables, keyed by marker name."""
+    tables: dict[str, str] = {}
+    price_stats = data.get("price_stats")
+    if isinstance(price_stats, Mapping) and price_stats:
+        rows = [
+            [key, value]
+            for key, value in price_stats.items()
+            if value is not None
+        ]
+        if rows:
+            tables["price_stats"] = _md_table(rows, ["Metric", "Value"])
+    stats_result = data.get("stats")
+    if isinstance(stats_result, Mapping):
+        summary_rows = stats_result.get("summary_rows") or []
+        if summary_rows:
+            rows = [
+                [
+                    row.get("location"),
+                    row.get("property_type"),
+                    row.get("stat_month"),
+                    row.get("avg_price_per_m2"),
+                    row.get("listing_count"),
+                ]
+                for row in summary_rows
+                if isinstance(row, Mapping)
+            ]
+            if rows:
+                tables["summary"] = _md_table(
+                    rows,
+                    ["Area", "Type", "Month", "Avg EGP/m²", "Listings"],
+                )
+        elif isinstance(stats_result.get("summary"), list):
+            # Fallback: the compact per-series summary.
+            rows = []
+            for entry in stats_result["summary"]:
+                if not isinstance(entry, Mapping):
+                    continue
+                points = entry.get("points") or []
+                if points:
+                    latest = points[-1]
+                    rows.append(
+                        [
+                            entry.get("location"),
+                            entry.get("property_type"),
+                            latest.get("month"),
+                            latest.get("avg_price_per_m2"),
+                            latest.get("listing_count"),
+                        ]
+                    )
+            if rows:
+                tables["summary"] = _md_table(
+                    rows,
+                    ["Area", "Type", "Month", "Avg EGP/m²", "Listings"],
+                )
+    return tables
+
+
+def chart_fence(title: str, config: Mapping[str, Any]) -> str:
+    """The self-contained chart artifact inside the .md file.
+
+    A fenced ```` ```chart ```` block carrying the Chart.js config as
+    JSON: the file renders its charts wherever markdown + the chart
+    JSON are understood, and the download serves it verbatim.
+    """
+    payload = json.dumps(
+        {"title": title, "config": config},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return f"```chart\n{payload}\n```"
+
+
+def assemble_report_markdown(
+    markdown: str,
+    charts: Mapping[str, Mapping[str, Any]],
+    tables: Mapping[str, str],
+) -> str:
+    """Replace the writer's markers with real artifacts; append the
+    unused ones as a data appendix.
+
+    The model proposes placement; the tool disposes — every number and
+    chart in the final file comes from the data queries, never from the
+    writer's imagination (§5's posture, made mechanical).
+    """
+
+    def _replace(match: re.Match[str]) -> str:
+        kind, name = match.group(1), match.group(2)
+        if kind == "chart" and name in charts:
+            chart = charts[name]
+            return chart_fence(
+                str(chart.get("title") or name), chart.get("config") or {}
+            )
+        if kind == "table" and name in tables:
+            return tables[name]
+        return match.group(0)  # unknown marker: left verbatim, stripped below
+
+    assembled = _MARKER_RE.sub(_replace, markdown)
+    # Which artifacts the writer actually placed (checked against the
+    # *original* markdown — the markers are gone from the assembled
+    # text). Whitespace-tolerant: ``{{ chart:trend }}`` counts.
+    placed = set(_MARKER_RE.findall(markdown))
+    used_charts = {
+        name for kind, name in placed if kind == "chart" and name in charts
+    }
+    used_tables = {
+        name for kind, name in placed if kind == "table" and name in tables
+    }
+    # Markers still present but unknown (writer hallucinated a name)
+    # are removed so no raw {{...}} ships in the file.
+    assembled = _MARKER_RE.sub("", assembled)
+
+    unused_charts = [
+        (name, charts[name]) for name in charts if name not in used_charts
+    ]
+    unused_tables = [
+        (name, tables[name]) for name in tables if name not in used_tables
+    ]
+    if unused_charts or unused_tables:
+        appendix: list[str] = ["", "## Data appendix", ""]
+        for name, chart in unused_charts:
+            appendix.append(chart_fence(
+                str(chart.get("title") or name), chart.get("config") or {}
+            ))
+        for _name, table in unused_tables:
+            appendix.extend(["", table])
+        assembled = assembled.rstrip() + "\n" + "\n".join(appendix)
+    return assembled[:MAX_REPORT_CHARS]
+
+
 async def persist_report(
     context: ToolContext,
     *,
@@ -165,17 +463,27 @@ async def persist_report(
 async def report_gen(
     context: ToolContext, state: AgentState, arguments: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Generate + persist the market report for the session's criteria."""
+    """Generate + persist the market report for the session's criteria.
+
+    The returned payload carries the ``.md`` file's markdown (charts and
+    tables embedded), the chart configs (the graph streams them as live
+    chart blocks), and the persisted report id.
+    """
     user_message = str(arguments.get("message", ""))
-    stats_result, price_stats, total = await gather_report_data(
-        context, state
+    data = await gather_report_data(context, state)
+    data_context = build_data_context(
+        data.get("stats"), data.get("price_stats"), data.get("total"),
+        bands=data.get("bands"),
     )
-    data_context = build_data_context(stats_result, price_stats, total)
     markdown, model, provider = await generate_report_markdown(
         context, user_message, data_context
     )
+    charts = build_report_charts(data)
+    tables = build_report_tables(data)
+    assembled = assemble_report_markdown(markdown, charts, tables)
+
     title = _report_title(
-        markdown, f"Market report — {datetime.now(timezone.utc):%b %Y}"
+        assembled, f"Market report — {datetime.now(timezone.utc):%b %Y}"
     )
 
     user_key = context.user_id or "anonymous"
@@ -184,24 +492,35 @@ async def report_gen(
         session_id=state.session_id,
         user_key=user_key,
         title=title,
-        markdown=markdown,
+        markdown=assembled,
     )
     result = {
         "tool": TOOL_NAME,
         "report_id": report_id,
         "title": title,
-        "md": markdown,
+        "md": assembled,
+        # Chart configs for the live block stream (the .md carries its
+        # own embedded copies in ```chart fences).
+        "charts": [
+            {"title": str(chart.get("title")), "config": chart.get("config")}
+            for chart in charts.values()
+        ],
         "model": model,
         "provider": provider,
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
     context.shared["last_report"] = result
+    context.shared["last_dataset_title"] = title
     return result
 
 
 __all__ = [
     "TOOL_NAME",
+    "assemble_report_markdown",
     "build_data_context",
+    "build_report_charts",
+    "build_report_tables",
+    "chart_fence",
     "generate_report_markdown",
     "persist_report",
     "report_gen",

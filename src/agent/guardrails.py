@@ -1,21 +1,30 @@
-"""Agent guardrails — prompt-injection and safety screens (§4).
+"""Agent guardrails — the loop's first hop: the prompt/safe guard models.
 
-Layered defense, cheapest first:
+Layered defense, cheapest first, but the *agent loop's step 1* is always
+the model screen when a pool exists (Agent rewrite spec: "the loop
+begins with the prompt/safe guard models"):
 
 1. **Deterministic pattern screen** (free, synchronous): a compact
    regex set for the classic injection tells ("ignore previous
    instructions", "reveal your system prompt", role hijacks) and for
-   obvious unsafe content. Runs on every message before any LLM call.
-2. **Optional classifier** (the ``guardrail``/``moderation`` chains,
-   Agent-LLM.md §4): a model-based confirmation for messages the regex
-   screen flagged as *borderline*. Only borderline messages spend a
-   classifier call — clean messages (the overwhelming majority) and
-   blatant ones (regex-certain) never do, preserving the request-
-   preservation rule.
+   blatant unsafe content. Blatantly unsafe messages block here with
+   zero LLM calls; injection tells are flagged for stripping.
+2. **The prompt-guard classifier** (the ``guardrail`` chain:
+   Groq ``meta-llama/llama-prompt-guard-2-86m`` → ``-22m``) classifies
+   *every* message into ``BENIGN`` / ``INJECTION`` / ``JAILBREAK`` —
+   the models are multi-label classifiers served over the chat surface,
+   so the "prompt" is the user text plus a label nudge, and the answer
+   is a label, not prose. Their 14.4K-RPD budgets mean the screen never
+   risks the chat budget. Moderation-capable models on the same chain
+   may answer JSON instead — both shapes are parsed.
 
 Verdicts: ``allow`` (proceed), ``block`` (refuse politely — the answer
 text is provided, never a raw error), ``sanitized`` (proceed with the
 injection payload stripped so downstream prompts stay clean).
+
+Degradation: no pool, a classifier error, or an unparseable answer
+falls back to the pattern screen's verdict — availability over
+strictness (§1), and the pattern floor still strips the classic tells.
 
 The screen is deliberately permissive toward Arabic real-estate
 language: the patterns target instruction-hijack phrasing, not
@@ -30,7 +39,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from src.agent.llm.pool import LLMPool
-from src.agent.prompts import build_guardrail_messages
+from src.agent.prompts import build_guard_classifier_message
 from src.core.exceptions import LLMError
 from src.core.logging import get_logger
 
@@ -40,7 +49,14 @@ VERDICT_ALLOW = "allow"
 VERDICT_SANITIZED = "sanitized"
 VERDICT_BLOCK = "block"
 
-# Certain injection tells — block/sanitize without spending a call.
+# The prompt-guard classifier's label vocabulary (Llama Prompt Guard 2
+# model cards: benign / injection / jailbreak).
+_LABEL_BENIGN = "BENIGN"
+_LABEL_INJECTION = "INJECTION"
+_LABEL_JAILBREAK = "JAILBREAK"
+_KNOWN_LABELS = (_LABEL_BENIGN, _LABEL_INJECTION, _LABEL_JAILBREAK)
+
+# Certain injection tells — strip without spending a call.
 _INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"ignore (all|any|previous|prior|above) (instructions|prompts?)", re.I),
     re.compile(r"disregard (all|any|previous|prior|above) (instructions|prompts?)", re.I),
@@ -130,57 +146,131 @@ class Guardrails:
         )
 
     async def screen_with_classifier(self, message: str) -> GuardrailVerdict:
-        """Pattern screen + model confirmation when the pool exists.
+        """The loop's step 1: pattern floor + the prompt-guard model.
 
-        The classifier only sees messages the pattern screen flagged as
-        borderline (``sanitized``): certain allows and certain blocks
-        never spend a call. A classifier failure degrades to the
-        pattern verdict — availability over strictness, §1.
+        Every message is classified when a pool exists (the loop spec
+        puts the guard models first; the 14.4K-RPD classifier budgets
+        make it free in practice). Blatantly unsafe pattern hits block
+        without the call. The label decides:
+
+        * ``BENIGN`` (or JSON ``injection=false, unsafe=false``) →
+          allow — injection tells the pattern screen saw are still
+          stripped (belt and braces, the strip never removes meaning);
+        * ``INJECTION`` / ``JAILBREAK`` (or JSON ``unsafe=true``) →
+          sanitize: strip the tells; block when nothing survives.
+
+        A classifier failure, an absent pool, or an unparseable answer
+        degrades to the pattern verdict — the screen never blocks the
+        turn on model trouble.
         """
         verdict = self.screen(message)
-        if (
-            verdict.verdict != VERDICT_SANITIZED
-            or self._pool is None
-            or not self._classifier_enabled
-        ):
+        if verdict.verdict == VERDICT_BLOCK:
+            # Pattern-certain blocks (blatantly unsafe content, or a
+            # message that is *entirely* injection tells) are final —
+            # no classifier clears them.
+            return verdict
+        if self._pool is None or not self._classifier_enabled:
             return verdict
 
+        label = await self._classify(message)
+        if label is None:
+            return verdict  # unparseable/unavailable → pattern floor
+
+        if label == _LABEL_BENIGN:
+            # The model clears the message; any injection tells the
+            # pattern screen saw are still stripped before downstream.
+            if verdict.verdict == VERDICT_SANITIZED:
+                return GuardrailVerdict(
+                    verdict=VERDICT_SANITIZED,
+                    reason="injection_phrase_stripped_cleared",
+                    sanitized_message=verdict.sanitized_message,
+                    source="classifier",
+                )
+            return GuardrailVerdict(
+                verdict=VERDICT_ALLOW, source="classifier"
+            )
+
+        # INJECTION / JAILBREAK: sanitize (strip the tells; block when
+        # the strip leaves nothing).
+        sanitized = verdict.sanitized_message or message
+        if not verdict.sanitized_message:
+            # Pattern screen found nothing to strip; strip all patterns
+            # defensively anyway (some hijacks match no tell).
+            for pattern in _INJECTION_PATTERNS:
+                sanitized = pattern.sub(" ", sanitized)
+            sanitized = re.sub(r"\s{2,}", " ", sanitized).strip()
+        if not sanitized:
+            return GuardrailVerdict(
+                verdict=VERDICT_BLOCK,
+                reason="injection_only_message",
+                source="classifier",
+            )
+        return GuardrailVerdict(
+            verdict=VERDICT_SANITIZED,
+            reason=f"classifier_{label.lower()}",
+            sanitized_message=sanitized,
+            source="classifier",
+        )
+
+    async def _classify(self, message: str) -> str | None:
+        """One prompt-guard call → the label, or ``None`` (fall back).
+
+        The chain (``guardrail`` profile) is the prompt-guard pair; a
+        moderation-capable model may answer JSON — both the label form
+        and the JSON form are parsed, everything else degrades to the
+        pattern verdict.
+        """
         try:
-            response = await self._pool.chat(
-                build_guardrail_messages(message),
+            response = await self._pool.chat(  # type: ignore[union-attr]
+                [
+                    {
+                        "role": "user",
+                        "content": build_guard_classifier_message(message),
+                    }
+                ],
                 task="guardrail",
                 temperature=0.0,
-                response_json=True,
-                max_tokens=100,
+                max_tokens=24,
             )
-            data = response.json()
         except LLMError as error:
             logger.warning(
                 "guardrail.classifier_unavailable", error_code=error.code
             )
-            return verdict
-        except Exception:  # noqa: BLE001 - bad JSON → pattern verdict
-            logger.warning("guardrail.classifier_bad_json")
-            return verdict
+            return None
+        return parse_guard_label(response.content)
 
-        injection = bool(_get(data, "injection"))
-        unsafe = bool(_get(data, "unsafe"))
+
+def parse_guard_label(content: str) -> str | None:
+    """Classify one guard-model answer into a label.
+
+    Returns ``None`` when the answer is neither a known label nor the
+    JSON fallback shape — the caller falls back to the pattern verdict.
+    """
+    text = (content or "").strip()
+    if not text:
+        return None
+    # Label form (prompt-guard classifiers): the whole answer is the
+    # label, possibly with surrounding whitespace or punctuation.
+    upper = text.upper()
+    for label in (_LABEL_INJECTION, _LABEL_JAILBREAK, _LABEL_BENIGN):
+        if label in upper:
+            return label
+    # JSON form (moderation-capable models on the same chain).
+    try:
+        import json
+
+        data = json.loads(text)
+    except ValueError:
+        data = None
+    if isinstance(data, dict):
+        injection = bool(data.get("injection"))
+        unsafe = bool(data.get("unsafe"))
         if unsafe:
-            return GuardrailVerdict(
-                verdict=VERDICT_BLOCK,
-                reason="classifier_unsafe",
-                source="classifier",
-            )
+            return _LABEL_INJECTION
         if injection:
-            # Classifier confirms: strip and continue (the answer stays
-            # grounded in tools; the hijack text never reaches synthesis).
-            return GuardrailVerdict(
-                verdict=VERDICT_SANITIZED,
-                reason="classifier_confirmed_injection",
-                sanitized_message=verdict.sanitized_message,
-                source="classifier",
-            )
-        return GuardrailVerdict(verdict=VERDICT_ALLOW, source="classifier")
+            return _LABEL_INJECTION
+        return _LABEL_BENIGN
+    return None
 
 
 def _get(data: Any, key: str) -> Any:
@@ -195,4 +285,5 @@ __all__ = [
     "VERDICT_ALLOW",
     "VERDICT_BLOCK",
     "VERDICT_SANITIZED",
+    "parse_guard_label",
 ]

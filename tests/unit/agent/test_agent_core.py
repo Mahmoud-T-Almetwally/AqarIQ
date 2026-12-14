@@ -430,49 +430,100 @@ class TestSurvey:
 
 
 class FakePool:
-    """Deterministic stand-in for LLMPool: echoes scripted responses."""
+    """Deterministic stand-in for LLMPool: scripted decisions + chats.
+
+    ``decide`` answers the intent-routing question set the way a real
+    decision model would (heuristic classification → typed answers);
+    ``chat`` answers the guardrail screen with a benign label and the
+    utility criteria extraction with a scripted slot set.
+    """
 
     def __init__(self, responses: list[str] | None = None):
         self.responses = list(responses or [])
         self.calls: list[dict[str, Any]] = []
 
     async def chat(self, messages, *, task="chat_synthesis", **kwargs):
+        from src.services.llm_client import LLMResponse
+
         self.calls.append({"task": task, "messages": messages})
-        if task == "intent_routing":
-            # Classify the embedded "Latest message: ..." like a real
-            # router would, then answer with a scripted budget when the
-            # heuristic found a search intent.
+        if task == "guardrail":
+            # The prompt-guard models answer with a label.
+            return LLMResponse(
+                content="BENIGN", model="prompt-guard", provider="groq"
+            )
+        if task == "utility_json":
+            # Criteria slot extraction (search intents only).
             user_text = next(
                 (
-                    m["content"].split("Latest message: ", 1)[-1]
+                    m["content"].split("Message: ", 1)[-1]
                     for m in messages
-                    if "Latest message: " in m.get("content", "")
+                    if "Message: " in m.get("content", "")
                 ),
                 "",
             )
             heuristic = classify_heuristic(user_text, Criteria())
             scripted = {"property_types": ["apartment"], "budget_max_egp": 5000000}
-            criteria = (
+            slots = (
                 scripted if heuristic.intent == "property_search"
                 else heuristic.criteria_updates
             )
-            content = json.dumps(
-                {
-                    "intent": heuristic.intent,
-                    "criteria": criteria,
-                    "missing_criteria": heuristic.missing_criteria,
-                    "ambiguity": 0.1,
-                    "injection_suspected": False,
-                }
+            return LLMResponse(
+                content=json.dumps(slots),
+                model="gpt-oss-20b",
+                provider="groq",
             )
         elif self.responses:
             content = self.responses.pop(0)
         else:
             content = "Here are the matching apartments."
-        from src.services.llm_client import LLMResponse
-
         return LLMResponse(
             content=content, model="fake-model", provider="fake"
+        )
+
+    async def decide(self, state, questions, *, task="intent_routing", **kwargs):
+        from src.agent.llm.sr import DecisionAnswer, DecisionResponse
+
+        self.calls.append({"task": task, "state": state})
+        message = str(
+            (state or {}).get("latest_message", "")
+            if isinstance(state, dict) else state
+        )
+        heuristic = classify_heuristic(message, Criteria())
+        answers = {
+            "intent": DecisionAnswer(
+                question_id="intent",
+                type="choice",
+                choice=heuristic.intent,
+                probabilities={heuristic.intent: 0.9},
+                confidence=0.9,
+            ),
+            "missing_criteria": DecisionAnswer(
+                question_id="missing_criteria",
+                type="noul",
+                noul=1.0 if heuristic.missing_criteria else 0.05,
+            ),
+            "injection_suspected": DecisionAnswer(
+                question_id="injection_suspected",
+                type="noul",
+                noul=0.02,
+            ),
+            "ambiguity": DecisionAnswer(
+                question_id="ambiguity",
+                type="score",
+                score=1.0 if heuristic.ambiguity >= 0.5 else 0.0,
+                legend={"0": "clear", "1": "needs_clarification", "2": "ambiguous"},
+            ),
+            "chart_type": DecisionAnswer(
+                question_id="chart_type",
+                type="choice",
+                choice="line",
+                probabilities={"line": 0.8},
+            ),
+        }
+        return DecisionResponse(
+            model="vllm-sr/d3-ultra",
+            answers=answers,
+            usage={"input_tokens": 120, "output_tokens": 5},
         )
 
 
@@ -703,9 +754,9 @@ class TestIdentity:
 
 
 class TestRegistry:
-    def test_all_six_tools_registered(self):
+    def test_all_seven_tools_registered(self):
         assert set(TOOL_REGISTRY) == {
-            "db_search", "stats_search", "chart_gen",
+            "db_search", "data_query", "stats_search", "chart_gen",
             "report_gen", "semantic_search", "survey_gen",
         }
 

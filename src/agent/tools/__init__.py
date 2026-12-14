@@ -8,7 +8,7 @@ registry, so the import lives here, once.
 
 from __future__ import annotations
 
-from src.agent.tools import chart_gen, db_search, report_gen
+from src.agent.tools import chart_gen, data_query, db_search, report_gen
 from src.agent.tools import semantic_search, stats_search, survey_gen
 from src.agent.tools.base import (
     TOOL_REGISTRY,
@@ -23,6 +23,7 @@ __all__ = [
     "ToolContext",
     "ToolError",
     "chart_gen",
+    "data_query",
     "db_search",
     "register_tool",
     "report_gen",

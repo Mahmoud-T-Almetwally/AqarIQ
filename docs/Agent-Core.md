@@ -10,19 +10,23 @@ per-user rate limits. The core read API (`API.md`) is untouched.
 src/agent/
 ├── state.py            # AgentState/Criteria: JSONB-snapshot state machine
 ├── blocks.py           # the §5 response envelope: Pydantic block models + SSE frames
-├── prompts.py          # every system prompt (intent, guardrail, survey, synthesis, report)
-├── intent.py           # Jev: pool-backed intent + slot extraction, heuristic floor
-├── guardrails.py       # pattern screen + optional classifier (guardrail chain)
-├── graph.py            # the orchestrator: guard → intent → tools → synthesis
+├── prompts.py          # prompts + the SR decision question set + chart/report markers
+├── intent.py           # Jev: SR decision routing + slot floor, heuristic fallback
+├── guardrails.py       # prompt-guard models first (loop step 1) + pattern floor
+├── graph.py            # the orchestrator: guard → decision → tools → synthesis
 └── tools/
     ├── base.py         # ToolContext, ToolError, TOOL_REGISTRY
     ├── db_search.py    # criteria → PropertySearchFilters → PropertiesRepository
+    ├── data_query.py   # data queries & summarization (metrics → chart-ready datasets)
     ├── stats_search.py # market_stats reads + location-word resolution
-    ├── chart_gen.py    # pure Chart.js config builders (stats-first)
+    ├── chart_gen.py    # Chart.js config registry (bar/line/scatter/pie/…)
     ├── survey_gen.py   # missing-criteria surveys (LLM design, template floor)
-    ├── report_gen.py   # deep_synthesis report + chat_reports persistence
+    ├── report_gen.py   # deep_synthesis report: .md with queries & charts embedded
     └── semantic_search.py  # hybrid vector+FTS (RRF) + QueryEmbedder
 
+src/agent/llm/sr.py     # the vLLM-SR System One decision client
+src/services/llm_client.py   # policy-driven OpenAI-compatible transport
+src/services/llm_status.py   # per-provider documented status policies
 src/api/chat.py         # the HTTP/SSE surface (see §3)
 src/api/chat_schemas.py # request models (bounded)
 src/api/deps.py         # + ChatDeps bundle, chat limiter, embedder, identity
@@ -41,18 +45,24 @@ src/main.py             # lifespan: chat limiter, query embedder, storage client
 POST /api/v1/chat/sessions/{id}/messages
   → quota check (messages: 10/hour, 20/day per user)
   → user message persisted (crash-safe: lose the answer, never the question)
-  → guardrails.screen_with_classifier
-      block   → polite refusal block, zero LLM calls
+  → guardrails.screen_with_classifier        [loop step 1: the guard models]
+      blatantly-unsafe pattern → block (zero LLM calls)
+      every message → Groq llama-prompt-guard-2 (BENIGN/INJECTION/JAILBREAK)
+      block   → polite refusal block, no other LLM call
       sanitize→ strip injection phrase, continue
-  → Jev (intent_routing chain, heuristic floor when no pool)
-      intent + criteria slots + missing_criteria + ambiguity + injection flag
+  → Jev: pool.decide on the SR decision model  [loop step 2: the decision]
+      intent choice + missing-criteria noul + injection noul
+      + ambiguity score + chart-type choice (one System One call)
+      slot extraction: regex floor ∪ one utility_json call (search intents)
   → survey resume: awaiting_criteria + structured answers → criteria merge
-  → tool plan (linear, ≤ agent_max_tool_calls_per_message):
+  → task assignment → tool plan (linear, ≤ agent_max_tool_calls_per_message):
       property_search → db_search  (or survey_gen when criteria are empty)
       semantic_search → semantic_search  (embed query, RRF with FTS leg)
-      market_stats    → stats_search → chart_gen
-      generate_chart  → stats_search → chart_gen
-      generate_report → report_gen (deep_synthesis, persisted to chat_reports)
+      market_stats    → data_query → chart_gen
+      generate_chart  → data_query → chart_gen (decision model's chart type)
+      generate_report → report_gen (deep_synthesis: .md file with
+                       data queries + ```chart fences embedded, charts
+                       also streamed as live chart blocks)
   → synthesis (chat_synthesis chain) wraps tool outputs conversationally
   → assistant message + blocks + state snapshot persisted
   → done event = the authoritative envelope

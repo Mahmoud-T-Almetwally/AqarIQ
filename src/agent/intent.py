@@ -1,20 +1,29 @@
-"""Jev — Layer-1 intent classification and criteria extraction (§4).
+"""Jev — Layer-1 intent routing over the SR decision system (§4).
 
-One request answers five questions at once (the d3 decision-model
-shape): the intent choice, the extracted criteria, a missing-criteria
-flag, an ambiguity score and an injection suspicion. The call runs
-through the pool's ``intent_routing`` chain (the SR router model,
-Agent-LLM.md §4); when *no* LLM is configured (local dev, tests, an
-outage mid-turn) a deterministic rule-based router takes over — the
-agent degrades to keyword intent + regex criteria extraction rather
-than refusing to answer, the same graceful-degradation posture the
-rest of the platform applies to Neon and Upstash.
+Rewritten for the System One protocol: the intent layer is no longer a
+chat prompt that *hopes* for JSON — it is **one decision call** on the
+vLLM-SR model answering five typed questions about a compact state
+(:func:`src.agent.prompts.build_intent_questions`):
 
-Both paths return the same :class:`IntentResult`; callers never learn
-which one answered. The rule-based path is deliberately conservative:
-it recognizes unambiguous keywords (Arabic and English) and leaves
-everything else to ``chitchat``, which is the safe default — a
-misrouted greeting costs nothing, a misrouted search burns LLM budget.
+* the intent *choice* (the canonical vocabulary, every option scored),
+* a *noul* for missing search criteria (→ the survey path),
+* a *noul* for suspected prompt injection,
+* a three-level *score* for ambiguity (→ 0.0 / 0.5 / 1.0),
+* a *choice* of chart type (used by the chart tool's config).
+
+Criteria slot extraction — a *generative* job the decision model does
+not do — is assigned to the ``utility_json`` chain (the small Groq
+models' task, per the task-assignment layer): one structured call for
+search-ish intents, merged over the free regex floor. The regex floor
+runs regardless, so a model that misses "٥ مليون" while the regex sees
+it never loses the user's budget.
+
+Degradation is unchanged in spirit: when *no* decision model is
+configured (local dev, tests, an outage mid-turn) or the call fails,
+a deterministic rule-based router answers — keyword intent + regex
+slots — so one bad SR minute never blocks the chat entrance. Both
+paths return the same :class:`IntentResult`; callers never learn which
+one answered.
 """
 
 from __future__ import annotations
@@ -24,7 +33,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from src.agent.llm.pool import LLMPool
-from src.agent.prompts import INTENTS, build_intent_messages
+from src.agent.prompts import (
+    CHART_TYPES,
+    INTENTS,
+    build_criteria_messages,
+    build_intent_questions,
+    build_intent_state,
+)
 from src.agent.state import Criteria
 from src.core.exceptions import LLMError
 from src.core.logging import get_logger
@@ -34,6 +49,9 @@ logger = get_logger(__name__)
 # Confidence the rule-based router reports for its matches: honest —
 # lower than a typical model answer, high enough to act on.
 _HEURISTIC_CONFIDENCE = 0.7
+
+# Search intents that justify one utility-model slot-extraction call.
+_SLOT_EXTRACTION_INTENTS = frozenset({"property_search", "semantic_search"})
 
 _ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 
@@ -67,7 +85,8 @@ _PROPERTY_TYPE_WORDS: dict[str, str] = {
 }
 
 _BUDGET_RE = re.compile(
-    r"(\d+(?:[.,]\d+)?)\s*(مليون|مليونين|ملايين|million|m|k|الف|ألف)"
+    r"(\d+(?:[.,]\d+)?)\s*(مليون|مليونين|ملايين|million|m|k|الف|ألف)",
+    re.I,
 )
 _BEDROOMS_RE = re.compile(r"(\d{1,2})\s*(غرف|غرفة|نوم|bedroom|bed|room)", re.I)
 _BATHROOMS_RE = re.compile(
@@ -138,7 +157,10 @@ class IntentResult:
     missing_criteria: bool = False
     ambiguity: float = 0.0
     injection_suspected: bool = False
-    source: str = "model"  # "model" | "heuristic"
+    source: str = "decision"  # "decision" | "heuristic"
+    # The decision model's chart-type pick (validated against the chart
+    # tool's registry); the chart tool receives it as its config seed.
+    chart_type: str | None = None
 
     def is_valid(self) -> bool:
         return self.intent in INTENTS
@@ -164,7 +186,7 @@ def extract_criteria_heuristic(message: str) -> dict[str, Any]:
 
     for match in _BUDGET_RE.finditer(text):
         value = float(match.group(1).replace(",", "."))
-        unit = match.group(2)
+        unit = match.group(2).lower()
         if unit in ("مليون", "مليونين", "ملايين", "million", "m"):
             value *= 1_000_000
         elif unit in ("k", "الف", "ألف"):
@@ -230,7 +252,7 @@ def extract_criteria_heuristic(message: str) -> dict[str, Any]:
     down = _DOWN_PAYMENT_RE.search(text)
     if down:
         value = float(down.group(1).replace(",", "."))
-        unit = down.group(2)
+        unit = (down.group(2) or "").lower()
         if unit in ("مليون", "مليونين", "ملايين", "million", "m"):
             value *= 1_000_000
         elif unit in ("k", "الف", "ألف"):
@@ -347,8 +369,25 @@ def _sanitize_model_criteria(raw: Any) -> dict[str, Any]:
     return clean
 
 
+def _merge_criteria(
+    heuristic: dict[str, Any], model: dict[str, Any]
+) -> dict[str, Any]:
+    """Union with the model winning scalars: slots are cheap to verify,
+    and a model that misses "٥ مليون" while the regex sees it should not
+    lose the user's budget (the old Jev merge semantics)."""
+    merged = dict(heuristic)
+    for key, value in model.items():
+        if key in ("property_types", "compounds", "cities",
+                   "governorates", "payment_scheme", "finishing"):
+            existing = merged.get(key) or []
+            merged[key] = list(dict.fromkeys(list(existing) + list(value)))
+        else:
+            merged[key] = value
+    return merged
+
+
 class IntentRouter:
-    """Jev: pool-backed classification with the heuristic floor."""
+    """Jev: decision-model routing with the heuristic floor."""
 
     def __init__(self, pool: LLMPool | None) -> None:
         self._pool = pool
@@ -360,81 +399,111 @@ class IntentRouter:
         *,
         session_id: str | None = None,
         user_id: str | None = None,
+        pending_survey: bool = False,
     ) -> IntentResult:
         """Classify one message. Never raises for model trouble — the
-        heuristic router answers instead (logged), so one bad LLM minute
-        never breaks the chat entrance."""
+        heuristic router answers instead (logged), so one bad decision
+        minute never breaks the chat entrance."""
         if self._pool is None:
             return classify_heuristic(message, criteria)
 
         try:
-            response = await self._pool.chat(
-                build_intent_messages(
-                    message, str(criteria.model_dump(exclude_defaults=True))
+            response = await self._pool.decide(
+                build_intent_state(
+                    message,
+                    str(criteria.model_dump(exclude_defaults=True)),
+                    pending_survey=pending_survey,
                 ),
+                build_intent_questions(),
                 task="intent_routing",
                 session_id=session_id,
                 user_id=user_id,
-                temperature=0.0,
-                response_json=True,
-                max_tokens=400,
             )
         except LLMError as error:
             logger.warning(
-                "jev.model_fallback_heuristic",
+                "jev.decision_fallback_heuristic",
                 error_code=error.code,
                 message=str(error)[:200],
             )
             return classify_heuristic(message, criteria)
 
-        try:
-            data = response.json()
-        except Exception:  # noqa: BLE001 - malformed → heuristic floor
-            logger.warning("jev.bad_json_fallback_heuristic")
-            return classify_heuristic(message, criteria)
-        return self._from_model(data, message, criteria, model=response.model)
+        return await self._from_decision(
+            response, message, criteria
+        )
 
-    def _from_model(
+    # ------------------------------------------------------------------
+    # Decision mapping
+    # ------------------------------------------------------------------
+
+    async def _from_decision(
         self,
-        data: Any,
+        response: Any,
         message: str,
         criteria: Criteria,
-        *,
-        model: str | None,
     ) -> IntentResult:
-        if not isinstance(data, dict):
-            return classify_heuristic(message, criteria)
-        intent = data.get("intent")
+        """DecisionResponse → IntentResult, with the criteria floor.
+
+        An invalid or missing intent choice is a routing failure — the
+        heuristic answers instead (the safe default costs nothing, a
+        misroute burns tool and synthesis budget).
+        """
+        intent = response.choice_of("intent")
         if intent not in INTENTS:
+            logger.warning("jev.decision_invalid_intent", intent=intent)
             return classify_heuristic(message, criteria)
 
-        model_criteria = _sanitize_model_criteria(data.get("criteria"))
-        # Union with the regex floor: slots are cheap to verify, and a
-        # model that misses "٥ مليون" while the regex sees it should not
-        # lose the user's budget.
-        merged = extract_criteria_heuristic(message)
-        for key, value in model_criteria.items():
-            if key in ("property_types", "compounds", "cities",
-                       "governorates", "payment_scheme"):
-                existing = merged.get(key) or []
-                merged[key] = list(dict.fromkeys(existing + value))
-            else:
-                merged[key] = value
+        # Criteria: regex floor always; the utility chain's structured
+        # extraction for search-ish intents (one call on otherwise-idle
+        # small-model budgets).
+        heuristic_updates = extract_criteria_heuristic(message)
+        model_updates: dict[str, Any] = {}
+        if intent in _SLOT_EXTRACTION_INTENTS:
+            model_updates = await self._model_criteria(message, criteria)
+        merged = _merge_criteria(heuristic_updates, model_updates)
 
-        ambiguity_raw = data.get("ambiguity")
-        try:
-            ambiguity = max(0.0, min(1.0, float(ambiguity_raw or 0.0)))
-        except (TypeError, ValueError):
-            ambiguity = 0.0
+        chart_type = response.choice_of("chart_type")
+        if chart_type not in CHART_TYPES:
+            chart_type = None
 
         return IntentResult(
             intent=intent,
             criteria_updates=merged,
-            missing_criteria=bool(data.get("missing_criteria")),
-            ambiguity=ambiguity,
-            injection_suspected=bool(data.get("injection_suspected")),
-            source="model",
+            missing_criteria=response.yes_probability("missing_criteria") >= 0.5,
+            ambiguity=min(1.0, max(0.0, response.expected_score("ambiguity"))),
+            injection_suspected=(
+                response.yes_probability("injection_suspected") >= 0.5
+            ),
+            source="decision",
+            chart_type=chart_type,
         )
+
+    async def _model_criteria(
+        self, message: str, criteria: Criteria
+    ) -> dict[str, Any]:
+        """One ``utility_json`` slot-extraction call (tolerant: any
+        failure simply returns {} — the regex floor already ran)."""
+        if self._pool is None:
+            return {}
+        try:
+            response = await self._pool.chat(
+                build_criteria_messages(
+                    message, str(criteria.model_dump(exclude_defaults=True))
+                ),
+                task="utility_json",
+                temperature=0.0,
+                response_json=True,
+                max_tokens=400,
+            )
+            data = response.json()
+        except LLMError as error:
+            logger.warning(
+                "jev.utility_extraction_unavailable", error_code=error.code
+            )
+            return {}
+        except Exception:  # noqa: BLE001 - malformed JSON → floor only
+            logger.warning("jev.utility_extraction_bad_json")
+            return {}
+        return _sanitize_model_criteria(data)
 
 
 __all__ = [

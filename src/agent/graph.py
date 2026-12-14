@@ -1,4 +1,4 @@
-"""The agent graph — one message's journey through the layers (§4).
+"""The agent graph — one message's journey through the loop (§4).
 
 A hand-rolled async state machine with LangGraph's shape and none of
 its weight (the free-tier deployment budget has no room for a second
@@ -7,24 +7,37 @@ orchestration framework; the graph here is deliberately linear):
 .. code-block:: text
 
     guard ──► intent ──┬─► survey_gen ──────────────┐ (awaiting_criteria)
+     (prompt-   (SR     │                            ▼
+      guard      decision)│                  [turn ends: survey block]
+      models)            ├─► db_search ──────────────┐
+                       │ ├─► semantic_search ────────┤
+                       │ ├─► data_query ─► chart_gen│
+                       │ └─► report_gen (charts+md) ┘
                        │                            ▼
-                       │                    [turn ends: survey block]
-                       ├─► db_search ──────────────┐
-                       ├─► semantic_search ────────┤
-                       ├─► stats_search ─► chart_gen│
-                       ├─► stats_search ───────────┤ (market_stats)
-                       └─► report_gen ─────────────┘
-                                                    ▼
-                                              synthesis ──► done
+                       │                      synthesis ──► done
+
+The rewrite's loop order, made explicit (the agent-loop spec):
+
+1. **Guard first, always** — every message passes the prompt/safe
+   guard models (Groq's ``llama-prompt-guard-2`` pair) before anything
+   else; a blocked message answers with the guardrail text and never
+   spends another LLM call (§4 guardrail posture).
+2. **The decision model** — the SR decision system (vLLM-SR, System
+   One) identifies the prompt's intent (chart gen, report gen,
+   chatting, …) plus the missing-criteria / injection / ambiguity
+   flags, and picks the chart type when a chart is coming.
+3. **Task assignment** — the intent routes to an ordered tool plan,
+   and every LLM hop behind it runs on its task-assigned chain (the
+   decision model for routing, prompt-guard for safety, the
+   Flash-Lite pair for chat, the flagship tier for reports, the small
+   Groq models for structured side-tasks — :mod:`src.agent.llm.routing`).
+4. **Tools execute, synthesis speaks** — tools produce blocks
+   (properties carousel, charts, report file); the final
+   ``chat_synthesis`` call wraps everything into the conversational
+   answer (§4 Layer 4).
 
 Rules encoded here, in one place:
 
-* **Guardrail first, always.** A blocked message answers with the
-  guardrail text and never spends an LLM call (§4 guardrail posture).
-* **Jev routes, tools execute, synthesis speaks.** The intent layer
-  (model or heuristic) picks the tool path; tools produce blocks; the
-  final ``chat_synthesis`` call wraps everything into the conversational
-  answer (§4 Layer 4).
 * **Tool budget per message.** At most ``agent_max_tool_calls_per_message``
   executions — the graph is linear today, the cap guards tomorrow's loops.
 * **Every tool emits SSE events** (start/end with duration and outcome)
@@ -77,12 +90,14 @@ from src.core.logging import get_logger
 logger = get_logger(__name__)
 
 # Intent → ordered tool plan. Each entry is a tool name; arguments are
-# built by the graph from the intent result and state.
+# built by the graph from the intent result and state. The chart tools
+# follow the data tool (its dataset rides the shared scratch), so the
+# chart is built from real queried data, never model-invented numbers.
 _TOOL_PLANS: dict[str, tuple[str, ...]] = {
     "property_search": ("db_search",),
     "semantic_search": ("semantic_search",),
-    "market_stats": ("stats_search", "chart_gen"),
-    "generate_chart": ("stats_search", "chart_gen"),
+    "market_stats": ("data_query", "chart_gen"),
+    "generate_chart": ("data_query", "chart_gen"),
     "generate_report": ("report_gen",),
     "survey_response": (),
     "chitchat": (),
@@ -113,7 +128,7 @@ class TurnResult:
 
 
 class AgentGraph:
-    """The orchestrator: guardrail → intent → tools → synthesis."""
+    """The orchestrator: guard → decision → tools → synthesis."""
 
     def __init__(
         self,
@@ -139,7 +154,7 @@ class AgentGraph:
         await self._emit("block", block)
 
     # ------------------------------------------------------------------
-    # The turn
+    # The turn (the agent loop)
     # ------------------------------------------------------------------
 
     async def run_turn(
@@ -155,14 +170,14 @@ class AgentGraph:
 
         ``intent_hint`` is the API layer's structural signal when it
         already knows the routing (the structured survey-resume path):
-        it short-circuits the classifier, saving one Jev call per
+        it short-circuits the decision call, saving one SR request per
         answered survey.
         """
         started = time.monotonic()
         result = TurnResult()
         language = detect_language(user_message)
 
-        # ── 1. Guardrail ───────────────────────────────────────────
+        # ── 1. Guard: the prompt/safe guard models (loop step 1) ────
         verdict = await self._guardrails.screen_with_classifier(user_message)
         if not verdict.allowed:
             state.push_history(ROLE_USER, user_message)
@@ -181,7 +196,7 @@ class AgentGraph:
             return result
         message = verdict.sanitized_message or user_message
 
-        # ── 2. Intent (Jev) ────────────────────────────────────────
+        # ── 2. Intent: the decision model (loop step 2) ─────────────
         state.push_history(ROLE_USER, message)
         if intent_hint is not None:
             intent_result = IntentResult(
@@ -195,6 +210,9 @@ class AgentGraph:
                 state.criteria,
                 session_id=state.session_id,
                 user_id=context.user_id,
+                pending_survey=(
+                    state.phase == PHASE_AWAITING_CRITERIA and bool(state.pending_survey)
+                ),
             )
         result.intent_source = intent_result.source
         state.intent_confidence = 1.0 - intent_result.ambiguity
@@ -233,14 +251,15 @@ class AgentGraph:
         result.intent = intent_result.intent
         state.intent = intent_result.intent
 
-        # ── 3. Tools ───────────────────────────────────────────────
+        # ── 3. Task assignment: intent → tool plan (loop step 3) ────
         blocks: list[dict[str, Any]] = []
         tool_outputs: list[dict[str, Any]] = []
         plan = _TOOL_PLANS.get(intent_result.intent, ())
 
         # Missing criteria → survey instead of a wild search (§4).
-        # Covers both the model's explicit flag and the heuristic path
-        # (which routes on keywords before slots are extracted).
+        # Covers both the decision model's explicit flag and the
+        # heuristic path (which routes on keywords before slots are
+        # extracted).
         if intent_result.intent == "property_search" and (
             intent_result.missing_criteria
             or not state.criteria.is_minimally_searchable()
@@ -378,7 +397,7 @@ class AgentGraph:
             "tool_start", {"tool": tool_name}
         )
         started = time.monotonic()
-        arguments: dict[str, Any] = {"message": message}
+        arguments = self._tool_arguments(tool_name, message, intent)
         try:
             output = await run_tool(tool_name, context, state, arguments)
         except ToolError as error:
@@ -464,6 +483,29 @@ class AgentGraph:
             "model": model,
             "provider": provider,
         }
+
+    def _tool_arguments(
+        self, tool_name: str, message: str, intent: IntentResult
+    ) -> dict[str, Any]:
+        """Per-tool arguments from the intent decision + message.
+
+        The chart tool receives the decision model's chart-type pick
+        plus its data query (graph spec: "a data query + a config");
+        the report tool receives the message; the search tools receive
+        the message for logging/summarization.
+        """
+        if tool_name == "chart_gen":
+            arguments: dict[str, Any] = {"message": message}
+            if intent.chart_type:
+                arguments["chart_type"] = intent.chart_type
+                arguments["config"] = {"type": intent.chart_type}
+            arguments["data_query"] = {"metric": "avg_price_per_m2"}
+            if intent.chart_type == "scatter":
+                arguments["data_query"] = {"metric": "price_vs_size"}
+            return arguments
+        if tool_name == "report_gen":
+            return {"message": message}
+        return {"message": message}
 
     # ------------------------------------------------------------------
     # Synthesis
@@ -653,6 +695,18 @@ def _blocks_from_tool_output(
                 ).model_dump()
             )
     elif tool_name == "report_gen":
+        # The report's embedded charts also stream as live chart blocks
+        # (interactive in-app), while the .md file keeps its fenced
+        # copies (report spec: chart generation *within the file*).
+        for chart in output.get("charts") or []:
+            config = chart.get("config") or {}
+            if config:
+                blocks.append(
+                    ChartBlock(
+                        title=chart.get("title"),
+                        config=config,
+                    ).model_dump()
+                )
         report_id = output.get("report_id")
         blocks.append(
             ReportBlock(
@@ -665,8 +719,9 @@ def _blocks_from_tool_output(
     elif tool_name == "survey_gen":
         survey = output.get("survey") or {}
         blocks.append(SurveyBlock.model_validate(survey).model_dump())
-    elif tool_name == "stats_search":
-        # Stats ride inside charts; the block is the chart, not a table.
+    elif tool_name in ("stats_search", "data_query"):
+        # Data rides inside charts/reports/synthesis; the block is the
+        # chart, not a table.
         pass
     return blocks
 
@@ -678,6 +733,8 @@ def _strip_heavy(output: Mapping[str, Any]) -> Mapping[str, Any]:
         return output
     stripped = dict(output)
     stripped.pop("series", None)
+    stripped.pop("dataset", None)
+    stripped.pop("charts", None)
     return stripped
 
 

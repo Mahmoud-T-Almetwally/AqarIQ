@@ -1,32 +1,45 @@
-"""The failover pool — task chains × key rotation × telemetry.
+"""The failover pool — task chains × key rotation × decisions × telemetry.
 
-One entry point, :meth:`LLMPool.chat`, owns the whole "spend the right
-budget on the right task" policy (Project-Description §4, Layer 4):
+Two entry points own the "spend the right budget on the right task"
+policy (Project-Description §4):
 
-1. resolve the failover chain for the *task* (``routing.resolve_chain``
-   — env-overridable, catalog-validated);
+**:meth:`LLMPool.chat`** — one logical generative call:
+
+1. resolve the failover chain for the *task*
+   (:func:`~src.agent.llm.routing.resolve_chain` — env-overridable,
+   catalog-validated);
 2. for each model in order, find its provider client and call it with
    full telemetry attribution; the client (ring mode) picks the key,
-   rotates on 429s and settles token usage internally;
+   rotates on 429 s / dead keys and settles token usage internally;
 3. any :class:`LLMError` — rate-limited, timed out, auth-dead, bad
-   response — fails over to the next model; a rate-limited model costs
-   zero extra requests because the ring's admission control fails fast
-   *before* the network;
+   response, **or the documented switch-model statuses (503/404/413,
+   handled by :mod:`src.services.llm_status`)** — fails over to the
+   next model. A rate-limited model costs zero extra requests because
+   the ring's admission control fails fast *before* the network; a
+   503 s out immediately because re-keying cannot help;
 4. exactly one logical-call telemetry event records what the user
-   experienced: final status, latency, tokens, the models tried and the
-   error codes that pushed the chain along.
+   experienced: final status, latency, tokens, the models tried and
+   the error codes that pushed the chain along.
+
+**:meth:`LLMPool.decide`** — one logical *decision* call on the SR
+system (agent loop step 2): typed questions about a state, answered by
+the vLLM-SR decision model over the native System One protocol
+(:mod:`src.agent.llm.sr`) with calibrated probabilities. The decision
+chain is single-model by design (§4 Layer 1: keys created from one IP
+share budgets, one key only); SR failures raise so the intent layer's
+heuristic floor answers — never blocking the turn.
 
 The pool never *waits* on rate limits — pacing is the caller's policy
 (the ETL extractor sleeps out TPM windows; chat fails over instead).
-When the whole chain is spent the pool raises one :class:`LLMError`
+When a whole chain is spent the pool raises one :class:`LLMError`
 summarizing every model's failure code, so the API layer can surface a
 single, honest error.
 
 ``make_llm_stack`` is the composition root the app factory uses: it
-builds the tracker, the key rings and whichever provider clients the
+builds the tracker, the key rings, whichever provider clients the
 configured credentials allow (partial stacks are fine locally — an
-absent provider simply fails over), while ``make_llm_clients`` remains
-the strict three-provider factory for callers that need all of them.
+absent provider simply fails over), and the System One client when the
+SR deployment is configured.
 """
 
 from __future__ import annotations
@@ -38,6 +51,7 @@ from typing import Any
 from src.agent.llm.keys import KeyRingSet
 from src.agent.llm.quotas import resolve_provider
 from src.agent.llm.routing import resolve_chain
+from src.agent.llm.sr import DecisionResponse, SystemOneClient
 from src.agent.llm.telemetry import (
     ATTEMPT_OK,
     CallContext,
@@ -54,7 +68,7 @@ logger = get_logger(__name__)
 
 @dataclass
 class LLMStack:
-    """The tracker, rings and pool the app boots with.
+    """The tracker, rings, decision client and pool the app boots with.
 
     ``pool`` is ``None`` when no provider credentials are configured at
     all (local/test); the tracker and rings still exist so the usage API
@@ -64,14 +78,19 @@ class LLMStack:
     tracker: UsageTracker
     rings: KeyRingSet
     pool: LLMPool | None
+    # The native SR decision client, when configured (also reachable
+    # through the pool's decide() — exposed for direct callers/tests).
+    sr_client: SystemOneClient | None = None
 
     async def aclose(self) -> None:
         if self.pool is not None:
             await self.pool.aclose()
+        elif self.sr_client is not None:
+            await self.sr_client.aclose()
 
 
 class LLMPool:
-    """Task-aware chat completions with cross-model failover."""
+    """Task-aware chat completions and decisions, with failover."""
 
     def __init__(
         self,
@@ -80,11 +99,13 @@ class LLMPool:
         rings: KeyRingSet,
         tracker: UsageTracker,
         settings: Settings,
+        sr_client: SystemOneClient | None = None,
     ) -> None:
         self._clients = clients
         self._rings = rings
         self.tracker = tracker
         self._settings = settings
+        self._sr_client = sr_client
 
     @property
     def rings(self) -> KeyRingSet:
@@ -94,9 +115,19 @@ class LLMPool:
     def clients(self) -> dict[str, LLMClient]:
         return dict(self._clients)
 
+    @property
+    def sr_client(self) -> SystemOneClient | None:
+        return self._sr_client
+
     async def aclose(self) -> None:
         for client in self._clients.values():
             await client.aclose()
+        if self._sr_client is not None:
+            await self._sr_client.aclose()
+
+    # ------------------------------------------------------------------
+    # Generative calls (OpenAI-compatible providers)
+    # ------------------------------------------------------------------
 
     async def chat(
         self,
@@ -158,9 +189,12 @@ class LLMPool:
                 )
             except LLMError as error:
                 # Every deliberate client failure — rate-limited, timed
-                # out, auth-dead, bad response — fails over to the next
-                # model; a rate-limited one costs zero extra requests
-                # because ring admission control fails before the network.
+                # out, auth-dead, bad response, or a documented
+                # switch-model status (503 service unavailable, 404
+                # model gone, 413 too large) — fails over to the next
+                # model. Rate-limited models cost zero extra requests
+                # (ring admission control fails before the network);
+                # 503/404/413 raise before any retry is wasted.
                 failures.append((model_id, error.code))
                 logger.warning(
                     "pool.model_failed_over",
@@ -220,6 +254,116 @@ class LLMPool:
             },
         )
 
+    # ------------------------------------------------------------------
+    # Decision calls (the SR decision system, System One protocol)
+    # ------------------------------------------------------------------
+
+    async def decide(
+        self,
+        state: str | dict[str, Any],
+        questions: dict[str, dict[str, Any]],
+        *,
+        task: str = "intent_routing",
+        model: str | None = None,
+        tool: str | None = None,
+        user_id: str | None = None,
+        device_id: str | None = None,
+        session_id: str | None = None,
+    ) -> DecisionResponse:
+        """One logical decision call: typed questions about a state.
+
+        The chain (``intent_routing`` → the configured SR decision
+        model) is single-model and single-key by design; an unresolvable
+        or unconfigured decision model raises :class:`LLMError` so the
+        caller's heuristic floor takes over.
+        """
+        chain = [model] if model else resolve_chain(task, self._settings)
+        context = CallContext(
+            task=task,
+            tool=tool,
+            user_id=user_id,
+            device_id=device_id,
+            session_id=session_id,
+        )
+        started = time.monotonic()
+        failures: list[tuple[str, str]] = []
+
+        for model_id in chain:
+            provider = resolve_provider(model_id)
+            if provider != "sr":
+                failures.append((model_id, "not_decision_model"))
+                continue
+            if self._sr_client is None:
+                failures.append((model_id, "no_client"))
+                logger.warning(
+                    "pool.sr_client_missing",
+                    model=model_id,
+                    task=task,
+                )
+                continue
+            try:
+                response = await self._sr_client.decide(
+                    state, questions, model=model_id, context=context
+                )
+            except LLMError as error:
+                failures.append((model_id, error.code))
+                logger.warning(
+                    "pool.decision_failed_over",
+                    task=task,
+                    model=model_id,
+                    error_code=error.code,
+                    message=str(error),
+                )
+                continue
+            self.tracker.record_call(
+                UsageEvent(
+                    timestamp=time.time(),
+                    task=task,
+                    status=ATTEMPT_OK,
+                    latency_ms=(time.monotonic() - started) * 1000.0,
+                    provider="sr",
+                    model=response.model,
+                    key=None,
+                    tool=tool,
+                    user_id=user_id,
+                    device_id=device_id,
+                    session_id=session_id,
+                    attempts=response.attempts,
+                    tokens_in=(response.usage or {}).get("input_tokens"),
+                    tokens_out=(response.usage or {}).get("output_tokens"),
+                    models_tried=tuple(f"{m} ({code})" for m, code in failures),
+                )
+            )
+            return response
+
+        status = self._aggregate_status(failures)
+        self.tracker.record_call(
+            UsageEvent(
+                timestamp=time.time(),
+                task=task,
+                status=status,
+                latency_ms=(time.monotonic() - started) * 1000.0,
+                provider="sr",
+                model=chain[-1],
+                key=None,
+                tool=tool,
+                user_id=user_id,
+                device_id=device_id,
+                session_id=session_id,
+                models_tried=tuple(f"{m} ({code})" for m, code in failures),
+                error_code=status,
+            )
+        )
+        raise LLMError(
+            f"decision call failed for task {task!r}",
+            details={
+                "task": task,
+                "models": [
+                    {"model": model_id, "error": code} for model_id, code in failures
+                ],
+            },
+        )
+
     @staticmethod
     def _aggregate_status(failures: list[tuple[str, str]]) -> str:
         codes = {code for _, code in failures}
@@ -239,10 +383,10 @@ def make_llm_stack(
     *,
     http_client: Any | None = None,
 ) -> LLMStack:
-    """Tracker + rings + pool from settings (the app factory's wiring).
+    """Tracker + rings + decision client + pool from settings (the app
+    factory's wiring).
 
-    Unlike the strict :func:`~src.services.llm_client.make_llm_clients`,
-    missing providers are *not* errors: each provider is built only when
+    Missing providers are *not* errors: each provider is built only when
     its credentials exist, so a local environment with just a Groq key
     still gets a working (partial) pool; a chain model whose provider is
     absent simply fails over and is reported as ``unavailable`` in
@@ -255,8 +399,8 @@ def make_llm_stack(
     is not an ``LLMError``, so it would bypass failover and the API
     exception handlers and 500 every turn with no boot-time signal).
     """
-    from src.agent.llm.routing import TASK_PROFILES, resolve_chain
     from src.core.exceptions import ConfigurationError
+    from src.agent.llm.routing import TASK_PROFILES
 
     for profile in TASK_PROFILES.values():
         try:
@@ -323,29 +467,39 @@ def make_llm_stack(
             tracker=tracker,
             http_client=http_client,
         )
+
+    # The SR decision system: native System One client, built whenever
+    # the deployment is configured (single key by design, §4 Layer 1).
+    sr_client: SystemOneClient | None = None
     sr_key = _secret("sr_api_key")
     if sr_key and settings.sr_base_url:
-        clients["sr"] = LLMClient(
-            provider="sr",
+        sr_client = SystemOneClient(
             base_url=settings.sr_base_url,
             api_key=sr_key,
             default_model=settings.sr_router_model,
             settings=settings,
-            tracker=tracker,
             http_client=http_client,
+            tracker=tracker,
         )
 
     pool = LLMPool(
-        clients=clients, rings=rings, tracker=tracker, settings=settings
-    ) if clients else None
+        clients=clients,
+        rings=rings,
+        tracker=tracker,
+        settings=settings,
+        sr_client=sr_client,
+    ) if (clients or sr_client) else None
     logger.info(
         "llm.stack_ready",
         providers=sorted(clients),
         gemini_keys=gemini_ring.size if gemini_ring else 0,
         groq_keys=groq_ring.size if groq_ring else 0,
-        pool=bool(clients),
+        sr_decision=bool(sr_client),
+        pool=bool(clients or sr_client),
     )
-    return LLMStack(tracker=tracker, rings=rings, pool=pool)
+    return LLMStack(
+        tracker=tracker, rings=rings, pool=pool, sr_client=sr_client
+    )
 
 
 __all__ = ["LLMPool", "LLMStack", "make_llm_stack"]

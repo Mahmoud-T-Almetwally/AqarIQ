@@ -1,18 +1,20 @@
-# AqarIQ — Agent / LLM Architecture (Groundwork)
+# AqarIQ — Agent / LLM Architecture
 
 The groundwork layer for the agent architecture described in
-Project-Description §4: **key rotation**, **usage telemetry** and
-**model tiering** — everything the Phase-3 agent core (Jev → LangGraph →
-tools → synthesis) will sit on. The core read API (see `API.md`) is
-untouched; this layer adds the `src/agent/llm/` package, extends
-`src/services/llm_client.py` with a multi-account mode, and exposes the
-usage data a dashboard will consume later.
+Project-Description §4: **key rotation**, **usage telemetry**, **task
+assignment**, **the SR decision client** and **documented status-code
+handling** — everything the agent loop (guard → decision → tools →
+synthesis) sits on. The core read API (see `API.md`) is untouched; this
+layer owns the `src/agent/llm/` package, the transport in
+`src/services/llm_client.py`, and the status policy tables in
+`src/services/llm_status.py`.
 
-The three pieces answer one constraint: **free-tier quotas are per
-model, per key (account)** — so throughput comes from spending the
-right model's budget on the right task, across as many keys as the
-environment provides, and from never spending a request to discover a
-budget that is already exhausted.
+The pieces answer one constraint: **free-tier quotas are per model,
+per key (account)** — so throughput comes from spending the right
+model's budget on the right task, across as many keys as the
+environment provides, from never spending a request to discover a
+budget that is already exhausted, and from handling every non-200
+exactly the way its provider documents it.
 
 ---
 
@@ -23,10 +25,12 @@ src/agent/llm/
 ├── quotas.py     # static per-model free-tier catalog + provider-day math
 ├── keys.py       # KeyRing / KeyRingSet: multi-account rotation + admission control
 ├── telemetry.py  # UsageTracker (dims, windows, events) + RedisUsageStore
-├── routing.py    # task profiles → failover chains (env-overridable)
-└── pool.py       # LLMPool (task-aware failover) + make_llm_stack factory
+├── routing.py    # task assignment: model groups → failover chains (env-overridable)
+├── sr.py         # SystemOneClient: the vLLM-SR decision system, natively
+└── pool.py       # LLMPool (chat + decide) + make_llm_stack factory
 
-src/services/llm_client.py   # + key-ring mode, per-attempt telemetry hook
+src/services/llm_status.py   # per-provider documented status policies (Gemini/Groq)
+src/services/llm_client.py   # policy-driven OpenAI-compatible transport
 src/api/usage.py             # /internal/usage/* dashboard endpoints
 src/api/internal.py          # mounts the usage router behind the shared secret
 src/main.py                  # lifespan wiring: stack, restore, flush loop
@@ -35,10 +39,10 @@ src/core/config.py           # GEMINI_API_KEYS / GROQ_API_KEYS, chains, telemetr
 
 Layering: `quotas` → `telemetry` → `keys` → `pool`, with
 `services/llm_client` consuming the ring/telemetry types through
-annotations only (no services→agent runtime import, so no cycles). The
-failover pool owns *ordering*; the clients own *transport, retries and
-key selection*; the rings own *admission*; the tracker owns
-*accounting*.
+annotations only (no services→agent runtime import, so no cycles).
+The failover pool owns *ordering*; the clients own *transport and
+status policies*; the rings own *admission*; the tracker owns
+*accounting*; the SR client owns the *decision protocol*.
 
 ---
 
@@ -143,22 +147,53 @@ hint the provider itself would have given.
 
 ### Failure handling inside one call (`llm_client.chat`)
 
-* **429** → the (key, model) quota arms its cooldown; if another key is
-  admissible, the *same logical call* rotates to it immediately — no
-  sleep (a different budget, not a retry of the same one), no extra
-  provider budget spent. With a single key, behavior is unchanged from
-  the original client: fail fast, never retry into a known-exhausted
-  budget.
-* **401/403** → the key is disabled provider-wide for an hour
-  (`AUTH_FAILURE_COOLDOWN_SECONDS`); the call rotates to a healthy key.
-  One bad credential never takes the provider down.
-* Response envelopes gain `key` (the alias that served the request) and
-  `attempts` (HTTP round-trips this call took) for logging and the
-  response `usage` block of the chat API.
+Every non-200 is dispatched through the provider's **documented**
+status policy (`src/services/llm_status.py` — transcribed from the
+Gemini and Groq API error references; `policies_snapshot()` exposes the
+tables for the ops view):
+
+* **429** (`rotate_key`) → the (key, model) quota arms its cooldown; if
+  another key is admissible, the *same logical call* rotates to it
+  immediately — no sleep (a different budget, not a retry of the same
+  one). With a single key, behavior is the original client's: fail
+  fast, never retry into a known-exhausted budget.
+* **401/403** (`disable_key`) → the key is disabled provider-wide for
+  an hour (`AUTH_FAILURE_COOLDOWN_SECONDS`); the call rotates to a
+  healthy key. One bad credential never takes the provider down.
+* **503 / 404 / 413 / 501** (`switch_model`) → the transport raises
+  *immediately* — these are model/service-level problems (Gemini's
+  `UNAVAILABLE`, a model that is gone, a too-large request), and
+  switching keys would yield the same result. The pool walks its chain
+  instead. (Deliberate change from the pre-rewrite client, which
+  retried 503 s on the same key with backoff.)
+* **500 / 502 / 504 / 408 / 409** (`retry_same_key`) → exponential
+  backoff on the same credentials (Gemini's troubleshooting guide:
+  backoff on transient errors only), then raise for the pool.
+* **400 / 422** (`fail`) → terminal for this model; the pool may still
+  try a different model, but no retries and no key rotation happen.
+
+Response envelopes keep `key` (the alias that served the request) and
+`attempts` (HTTP round-trips this call took) for logging and the
+response `usage` block of the chat API.
 
 ---
 
-## 4. Model tiering (`routing.py`)
+## 4. Task assignment (`routing.py`)
+
+Models are grouped by the job they serve — the roster task profiles
+compose into chains:
+
+* ``decision`` — the SR d3 model (intent routing, System One protocol)
+* ``guard`` — the prompt-guard classifiers (safety screens)
+* ``chat`` — the Gemini Flash-Lite pair (conversational-scale budgets)
+* ``deep`` — the Gemini flagship tier (20 RPD per key: reports)
+* ``etl`` / ``utility`` — Groq generative models (extraction, side-tasks)
+
+The **descent rule** is baked into every chain: when a model's quota is
+out, the ring first rotates *keys for the same model* (per-key
+quotas); when every key's quota for that model is spent, the pool
+descends — a smaller Gemini model next, Groq's keys after the Gemini
+tier is gone (Groq rotating its own keys by the same logic).
 
 Tasks declare failover chains; the pool walks them. Every chain is
 env-overridable (`LLM_CHAIN_*`, comma-separated) and validated at
@@ -176,14 +211,66 @@ fast).
 | `intent_routing` | the configured `SR_ROUTER_MODEL` | Jev stays on the vLLM-SR decision model; single-key by design (§4), not part of the Gemini/Groq rotation. |
 
 `LLMPool.chat(messages, task=…, tool=…, user_id=…, device_id=…,
-session_id=…)` is the single entry point the future chat endpoint and
-agent nodes will call: it resolves the chain, calls each model's
-provider client (which rotates keys internally), fails over on any
-deliberate `LLMError`, records one logical-call telemetry event, and —
-when the whole chain is spent — raises a single `LLMError` summarizing
-every model's failure code. The pool never *waits* on rate limits;
-waiting is a caller policy (the ETL extractor sleeps out TPM windows;
-chat fails over instead).
+session_id=…)` is the generative entry point: it resolves the chain,
+calls each model's provider client (which rotates keys internally),
+fails over on any deliberate `LLMError` — including the
+documented switch-model statuses, which the clients raise before any
+retry is wasted — records one logical-call telemetry event, and, when
+the whole chain is spent, raises a single `LLMError` summarizing every
+model's failure code. The pool never *waits* on rate limits; waiting
+is a caller policy (the ETL extractor sleeps out TPM windows; chat
+fails over instead).
+
+`LLMPool.decide(state, questions, task="intent_routing", …)` is the
+decision entry point: one System One call on the SR decision model
+(via the client below), single-model and single-key by design; SR
+failures raise so the intent layer's heuristic floor answers.
+
+---
+
+## 4a. The SR decision system (`sr.py` — the System One protocol)
+
+The vLLM Semantic Router decision models (Decision 3.0, e.g.
+`vllm-sr/d3-ultra`) are **not chat models**: they answer *typed
+questions* about a *state* in one request, with a calibrated
+probability for every option. The rewrite speaks the native surface —
+`POST {SR_BASE_URL}/v1/systemone`:
+
+```json
+{
+  "model": "vllm-sr/d3-ultra",
+  "state": {"latest_message": "…", "known_criteria": "…"},
+  "questions": {
+    "intent":  {"type": "choice", "instructions": "…",
+                "criteria": {"property_search": "…", "chitchat": "…"}},
+    "missing_criteria": {"type": "noul", "instructions": "…"},
+    "ambiguity": {"type": "score", "criteria": ["clear", "unclear", "ambiguous"]}
+  }
+}
+```
+
+* **choice** — criteria maps option key → description (2–255 options
+  on D3); the answer carries the pick, the full probability
+  distribution and a calibrated confidence.
+* **noul** — a yes/no question; the answer's `noul` field is the
+  yes-probability.
+* **score** — an ordered level list (2–10); the answer's `score` is
+  the expected 0-indexed level (three levels map ambiguity onto
+  0.0 / 0.5 / 1.0).
+
+Client-side bounds enforced before the network: state ≤ 32,000
+characters (state-once budget; we send the last message + a compact
+criteria summary, never the history), ≤ 64 questions per request (we
+use 5).
+
+Error handling, per the System One HTTP reference: **422** names the
+offending question → retried once *without* it (the documented Router
+behavior); **429 / 529** honor `Retry-After` (1 s documented default)
+and retry once, bounded; **503** honors `Retry-After` (5 s default,
+same bound) and retries once; **413** halves the state and retries
+once; **400 / 404 / 415 / 500 / 504** raise immediately. Every raise
+means "fall back to the heuristic floor" at the caller — the decision
+layer degrades, never blocks the chat.
 
 ---
 

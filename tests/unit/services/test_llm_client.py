@@ -230,7 +230,7 @@ class TestRetries:
         def handler(request):
             calls["n"] += 1
             if calls["n"] == 1:
-                return httpx2.Response(503)
+                return httpx2.Response(500)
             return httpx2.Response(200, json=ok_body("recovered"))
 
         client, journal = make_client(handler)
@@ -238,6 +238,29 @@ class TestRetries:
         response = await client.chat(MESSAGES)
         assert response.content == "recovered"
         assert calls["n"] == 2
+
+    async def test_503_switches_model_immediately(
+        self, make_client, no_sleep
+    ):
+        """Gemini's 503 (UNAVAILABLE — service overloaded) is a
+        service-level problem: re-keying and retrying yield the same
+        result, so the client raises at once and the *pool* moves to
+        another model or provider (Agent-LLM rewrite spec)."""
+        client, journal = make_client(lambda r: httpx2.Response(503))
+        client.settings.llm_max_retries = 2
+        with pytest.raises(LLMError) as exc_info:
+            await client.chat(MESSAGES)
+        assert "503" in str(exc_info.value)
+        assert exc_info.value.details["action"] == "switch_model"
+        assert len(journal) == 1  # no retries, no re-keys burned
+
+    async def test_404_model_gone_switches_model(self, make_client, no_sleep):
+        client, journal = make_client(lambda r: httpx2.Response(404))
+        client.settings.llm_max_retries = 2
+        with pytest.raises(LLMError) as exc_info:
+            await client.chat(MESSAGES)
+        assert exc_info.value.details["action"] == "switch_model"
+        assert len(journal) == 1
 
     async def test_retryable_status_exhausted(self, make_client, no_sleep):
         client, journal = make_client(lambda r: httpx2.Response(502))
