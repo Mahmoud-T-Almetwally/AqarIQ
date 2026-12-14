@@ -468,24 +468,63 @@ def build_survey_messages(
 # Chart-call planning & repair (the tool-call feedback loop)
 # ---------------------------------------------------------------------------
 
-CHART_PLANNING_SYSTEM_PROMPT = """\
+# The call contract is derived from the code that enforces it at build
+# time (queries.py owns the pair→source table, chart_gen the type
+# registry) — imported lazily inside the builders below, because the
+# tool modules import this module at load (a module-level import would
+# be circular). The derivation is the point: the prompts are built from
+# the parser's own vocabulary, so a registry change can never leave the
+# prompts teaching a stale vocabulary — that drift was the repair loop's
+# original bug (the parser's errors listed pairs the prompts had never
+# taught, so the model could only guess).
+
+
+def _chart_call_vocabulary() -> tuple[str, str, str, str, str]:
+    """(contract block, dimension list, measure list, pair table, type
+    list) — generated from the parser's own vocabulary so the prompts
+    teach exactly what the parser accepts (single source of truth)."""
+    from src.agent.tools.chart_gen import CHART_TYPES
+    from src.agent.tools.queries import (
+        DIMENSIONS,
+        MEASURES,
+        NUMERIC_COLUMNS,
+        VALID_PAIRS,
+    )
+
+    dimensions = ", ".join(DIMENSIONS + NUMERIC_COLUMNS)
+    measures = ", ".join(MEASURES)
+    pairs = "; ".join(f"({x}, {y})" for x, y in VALID_PAIRS)
+    types = ", ".join(CHART_TYPES)
+    contract = (
+        "{\n"
+        f'  "x": <dimension: {dimensions}>,\n'
+        f'  "y": <measure: {measures}> — y can NEVER equal x,\n'
+        f'  "type": <one of {types}>,\n'
+        '  "filters": {...},\n'
+        '  "title": <optional>\n'
+        "}"
+    )
+    return contract, dimensions, measures, pairs, types
+
+
+def _chart_planning_system_prompt() -> str:
+    """The planning system prompt, generated from the live registry."""
+    contract, dimensions, measures, pairs, types = _chart_call_vocabulary()
+    return f"""\
 You plan chart calls for an Egyptian real-estate assistant. Each chart \
 is a JSON object:
 
-{"x": <dimension>, "y": <measure>, "type": <chart type>, "filters": {…}, \
-"title": <optional>}
+{contract}
 
-- x (dimension): one of month, city, compound, governorate, \
-property_type, price_band, delivery_year, finishing, size_m2.
-- y (measure): one of avg_price_per_m2, count, price_egp. y can NEVER \
-be the same as x.
-- Valid (x, y) pairs only: (month, avg_price_per_m2); (city|compound|\
-governorate|property_type, avg_price_per_m2); (city|compound|\
-governorate|property_type|price_band|delivery_year|finishing, count); \
-(size_m2, price_egp).
-- type: one of bar, hbar, line, area, scatter, pie, doughnut. Scatter \
-only fits (size_m2, price_egp); line/area fit time trends; pie/\
-doughnut fit shares of a whole; bar/hbar fit comparisons.
+- x (dimension): one of {dimensions}.
+- y (measure): one of {measures}. y can NEVER be the same as x.
+- Valid (x, y) pairs ONLY — every pair with a data source: {pairs}. \
+Any other combination has no data source and will be rejected. When x \
+is the month time axis, y must be avg_price_per_m2; counts pair with \
+the non-month dimensions; (size_m2, price_egp) is the scatter pair.
+- type: one of {types}. Scatter only fits (size_m2, price_egp); line/\
+area fit time trends; pie/doughnut fit shares of a whole; bar/hbar fit \
+comparisons.
 - filters: any of price_min, price_max (EGP integers), property_type \
 (list), compounds, cities, governorates (lists of names), bedrooms_min, \
 bedrooms_max, bathrooms_min, bathrooms_max, size_min_m2, size_max_m2, \
@@ -495,9 +534,73 @@ expressions). The session's known criteria apply automatically — only \
 add filters the user explicitly asked for.
 - months: optional integer 3-24 (month series only).
 
-Reply with ONLY a JSON object: {"charts": [<call>, ...]} — one call per \
-chart the user asked for, at most {max_charts}. If the user asked for \
-no chart, reply {"charts": []}."""
+Reply with ONLY a JSON object: {{"charts": [<call>, ...]}} — one call \
+per chart the user asked for, at most {{max_charts}}. If the user asked \
+for no chart, reply {{"charts": []}}."""
+
+
+#: The planning system prompt as a lazily-built module attribute (PEP
+#: 562): building it imports the tool layer (the registry the prompt is
+#: generated from), and the tool layer imports this module — an eager
+#: build would be circular. First access happens inside a builder call,
+#: long after both packages are loaded.
+_CHART_PLANNING_SYSTEM_PROMPT: str | None = None
+
+
+def _planning_prompt_cached() -> str:
+    global _CHART_PLANNING_SYSTEM_PROMPT
+    if _CHART_PLANNING_SYSTEM_PROMPT is None:
+        _CHART_PLANNING_SYSTEM_PROMPT = _chart_planning_system_prompt()
+    return _CHART_PLANNING_SYSTEM_PROMPT
+
+
+def _chart_repair_system_prompt() -> str:
+    """The repair system prompt, generated from the same registry."""
+    contract, dimensions, measures, pairs, types = _chart_call_vocabulary()
+    return f"""\
+You fix invalid chart calls for an Egyptian real-estate assistant. You \
+will get one JSON call that failed validation and the list of errors. \
+Return the corrected call as ONLY a JSON object with the same shape:
+
+{contract}
+
+Fix every reported error:
+- x must be a dimension (one of {dimensions}); y must be a DIFFERENT \
+column that is a measure (one of {measures}).
+- The (x, y) pair must have a data source. The ONLY valid pairs are: \
+{pairs}. Any other combination has no data source — choose the closest \
+valid pair that preserves the user's intent (a month time axis pairs \
+with avg_price_per_m2; counts pair with the non-month dimensions; \
+(size_m2, price_egp) is the scatter pair).
+- type must be one of {types} (scatter only fits (size_m2, price_egp); \
+pie/doughnut fit shares of a whole; line/area fit time trends).
+- filters must use valid keys with literal values.
+Keep the user's intent; keep any part of the call that did not fail."""
+
+
+#: The repair system prompt as a lazily-built module attribute (same
+#: registry derivation and circular-import avoidance as the planning
+#: prompt above).
+_CHART_REPAIR_SYSTEM_PROMPT: str | None = None
+
+
+def _repair_prompt_cached() -> str:
+    global _CHART_REPAIR_SYSTEM_PROMPT
+    if _CHART_REPAIR_SYSTEM_PROMPT is None:
+        _CHART_REPAIR_SYSTEM_PROMPT = _chart_repair_system_prompt()
+    return _CHART_REPAIR_SYSTEM_PROMPT
+
+
+def __getattr__(name: str):
+    """PEP 562 lazy constants: ``CHART_PLANNING_SYSTEM_PROMPT`` and
+    ``CHART_REPAIR_SYSTEM_PROMPT`` are generated from the tool layer's
+    live registry on first access (an eager build would be a circular
+    import — tools import this module at load)."""
+    if name == "CHART_PLANNING_SYSTEM_PROMPT":
+        return _planning_prompt_cached()
+    if name == "CHART_REPAIR_SYSTEM_PROMPT":
+        return _repair_prompt_cached()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def build_chart_planning_messages(
@@ -507,11 +610,12 @@ def build_chart_planning_messages(
     max_charts: int,
 ) -> list[dict[str, str]]:
     """Ask the model to propose the turn's chart calls (the tool-call
-    planning hop of the feedback loop)."""
+    planning hop of the feedback loop). The system prompt is generated
+    from the parser's live registry (see :func:`_chart_call_vocabulary`)."""
     return [
         {
             "role": "system",
-            "content": CHART_PLANNING_SYSTEM_PROMPT.replace(
+            "content": _planning_prompt_cached().replace(
                 "{max_charts}", str(max_charts)
             ),
         },
@@ -525,29 +629,16 @@ def build_chart_planning_messages(
     ]
 
 
-CHART_REPAIR_SYSTEM_PROMPT = """\
-You fix invalid chart calls for an Egyptian real-estate assistant. You \
-will get one JSON call that failed validation and the list of errors. \
-Return the corrected call as ONLY a JSON object with the same shape:
-
-{"x": <dimension>, "y": <measure>, "type": <chart type>, "filters": {…}, \
-"title": <optional>}
-
-Fix every reported error: x must be a dimension (month, city, compound, \
-governorate, property_type, price_band, delivery_year, finishing, \
-size_m2), y a different column that is a measure (avg_price_per_m2, \
-count, price_egp), the (x, y) pair must have a data source, type must \
-be one of bar, hbar, line, area, scatter, pie, doughnut, and filters \
-must use valid keys with literal values. Keep the user's intent."""
-
-
 def build_chart_repair_messages(
     call: Any, errors: list[str]
 ) -> list[dict[str, str]]:
     """The error-feedback hop: the invalid call plus its errors, sent
-    back to the model to fix (bounded by the retry budget)."""
+    back to the model to fix (bounded by the retry budget).
+
+    The system prompt is rebuilt per call from the live registry, so the
+    model is always taught the exact vocabulary the parser enforces."""
     return [
-        {"role": "system", "content": CHART_REPAIR_SYSTEM_PROMPT},
+        {"role": "system", "content": _chart_repair_system_prompt()},
         {
             "role": "user",
             "content": (
@@ -622,8 +713,11 @@ def build_report_messages(
 
 
 __all__ = [
-    "CHART_PLANNING_SYSTEM_PROMPT",
-    "CHART_REPAIR_SYSTEM_PROMPT",
+    # CHART_PLANNING_SYSTEM_PROMPT / CHART_REPAIR_SYSTEM_PROMPT are
+    # lazily-built module attributes (PEP 562, generated from the tool
+    # layer's live registry — see module __getattr__); imported by name
+    # where needed, not listed here because static analyzers cannot see
+    # dynamic attributes.
     "CHART_TYPES",
     "CRITERIA_SYSTEM_PROMPT",
     "GUARDRAIL_SYSTEM_PROMPT",

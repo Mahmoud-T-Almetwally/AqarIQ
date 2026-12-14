@@ -100,6 +100,26 @@ session), so `/internal/usage` answers per-user volumes.
   synthesized answer mentions, conversationally, what could not be
   built. Raw tool errors are logged server-side and ship as polite
   retry hints, never as error text.
+* **Prompts derive from the parser's registry** — the planning and
+  repair system prompts are *generated* from `queries.VALID_PAIRS`,
+  `queries.DIMENSIONS/MEASURES` and `chart_gen.CHART_TYPES` (lazy
+  PEP 562 attributes — the tool layer imports this module, so an eager
+  build would be circular). Hand-written vocabularies in the prompts
+  drifted from the parser once already: the repair prompt never taught
+  the pair table, so the model repaired `y == x` into an invalid pair
+  and burned the retry budget; the sync is now mechanical
+  (`tests/unit/agent/test_scenario_regressions.py`). Validation errors
+  are self-sufficient — the `x == y` error names the default measure
+  for x — so a model reading only the errors can fix the call.
+* **Stats-slice sources acknowledge filters they cannot express** —
+  `month × avg_price_per_m2` (the precomputed stats series) and the
+  leaderboard slice narrow only on location ids and property types;
+  a corrected filter set carrying anything else (price bounds, rooms,
+  finishing …) is not silently dropped: `run_query` runs one bounded
+  cached `PropertiesRepository.count` with the full corrected set and
+  marks the dataset `partial` (`matching_listings` /
+  `partial_filters` ride the summary for synthesis) — the query layer
+  provably sees the user's filters and the chart's story stays honest.
 * **Multi-chart** — one message may request up to
   `AGENT_MAX_CHARTS_PER_MESSAGE` charts; each is a separate
   `chart_gen` execution with its own `tool_start`/`tool_end` events

@@ -306,10 +306,15 @@ def parse_chart_call(
         x, y = y, x
         corrections.append(f"axes swapped (measures belong in y): x={x}, y={y}")
 
-    # x == y — never a chart; retry-worthy, floor substitutes y.
+    # x == y — never a chart; retry-worthy, floor substitutes y. The
+    # error states its own fix (the default measure for this x), so a
+    # model reading only the errors can repair the call without any
+    # other vocabulary.
     if x is not None and x == y:
+        fallback_measure = default_measure_for(x)
         errors.append(
-            f"y cannot be the same as x (both {x!r}); pick a measure for y"
+            f"y cannot be the same as x (both {x!r}); pick a measure for y "
+            f"(e.g. {fallback_measure!r})"
         )
         y = None
 

@@ -171,6 +171,17 @@ async def run_query(
     :class:`~src.db.search.PropertySearchFilters`) and optionally
     ``months``. Returns a dataset dict — possibly ``empty`` — never
     raises for missing data; only infrastructure failures propagate.
+
+    A stats-slice source (series/summary) that carries filters the
+    precomputed slice cannot express (price bounds, rooms, finishing…)
+    is *acknowledged*, not silently widened: the engine runs one
+    bounded count through the properties repository with the full
+    corrected filter set, and marks the dataset ``partial`` — the
+    filtered-conversation contract stays honest, the corrected set
+    provably reaches the query layer, and the count rides the dataset
+    summary instead of vanishing (the original bug: the trend query
+    dropped the price ceiling on the floor, and nothing recorded the
+    filter the user stated).
     """
     x = str(spec.get("x") or "month")
     y = str(spec.get("y") or "avg_price_per_m2")
@@ -186,12 +197,104 @@ async def run_query(
     months = clamp_months(spec.get("months"))
 
     if source == _SOURCE_SERIES:
-        return await _query_stats_series(context, filters, x, y, months)
+        return await _acknowledge_unexpressible(
+            context,
+            await _query_stats_series(context, filters, x, y, months),
+            filters,
+        )
     if source == _SOURCE_SUMMARY:
-        return await _query_stats_summary(context, filters, x, y)
+        return await _acknowledge_unexpressible(
+            context,
+            await _query_stats_summary(context, filters, x, y),
+            filters,
+        )
     if source == _SOURCE_FACETS:
         return await _query_facets(context, filters, x, y)
     return await _query_scatter(context, filters, x, y)
+
+
+# The slice parameters the stats sources can actually narrow on (the
+# repository's ``location_ids`` / ``property_types``); anything else in
+# the corrected filter set is un-expressible there.
+_SLICE_FIELDS = frozenset(
+    ("location_ids", "property_types", "location_words")
+)
+
+
+def _unexpressible_filters(
+    filters: Any,
+) -> dict[str, Any]:
+    """The corrected filter fields the stats slice cannot carry — the
+    set whose silent drop made the filtered-conversation contract a
+    lie (everything except locations and property types)."""
+    payload = filters.model_dump(mode="json", exclude_defaults=True)
+    for knob in ("limit", "offset", "sort", "q", "include_inactive"):
+        payload.pop(knob, None)
+    for word in ("compounds", "cities", "governorates"):
+        payload.pop(word, None)
+    payload.pop("property_type", None)
+    return payload
+
+
+async def _acknowledge_unexpressible(
+    context: ToolContext,
+    dataset: dict[str, Any],
+    filters: Any,
+) -> dict[str, Any]:
+    """Fold the un-expressible filters into the dataset honestly.
+
+    One bounded :meth:`PropertiesRepository.count` with the *full*
+    corrected filter set (a cached read on the read path the browsing
+    API already uses) records what the filters mean for the story, and
+    the dataset is marked ``partial`` — the series numbers themselves
+    are the precomputed slice and cannot be narrowed further, but the
+    count of matching listings rides the summary for synthesis and the
+    query layer has provably seen the corrected set.
+    """
+    extra = _unexpressible_filters(filters)
+    if not extra or dataset.get("empty"):
+        return dataset
+    count = await _bounded_count(context, filters)
+    if count is None:
+        return dataset
+    dataset["partial"] = True
+    dataset["summary"] = dict(dataset.get("summary") or {})
+    dataset["summary"]["matching_listings"] = count
+    dataset["summary"]["partial_filters"] = list(extra)
+    dataset["total"] = count
+    logger.info(
+        "queries.stats_slice_partial",
+        x=dataset.get("x"),
+        y=dataset.get("y"),
+        unexpressible=sorted(extra),
+        matching=count,
+    )
+    return dataset
+
+
+async def _bounded_count(
+    context: ToolContext, filters: Any
+) -> int | None:
+    """One bounded count over the corrected filter set (cached, cheap;
+    ``None`` on infrastructure failure — the acknowledgment is
+    best-effort, never fatal to the chart)."""
+    from src.db.repositories.properties import PropertiesRepository
+
+    factory = context.session_factory
+    if factory is None:
+        return None
+    try:
+        async with factory() as session:
+            repo = PropertiesRepository(
+                session, redis=context.redis,
+                cache_version=context.cache_version,
+            )
+            return await repo.count(filters)
+    except Exception as error:  # noqa: BLE001 - acknowledgment is optional
+        logger.warning(
+            "queries.filter_acknowledgment_failed", error=str(error)[:200]
+        )
+        return None
 
 
 def _empty(x: str, y: str, reason: str) -> dict[str, Any]:
