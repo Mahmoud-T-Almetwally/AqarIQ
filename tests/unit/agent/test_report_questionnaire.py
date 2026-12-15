@@ -66,7 +66,25 @@ class _FakeMarketStatsRepo:
         ]
 
     async def summary(self, **kwargs):
-        return []
+        # The snapshot leaderboard (one row per location × type).
+        return [
+            {
+                "location": {"governorate": "Cairo", "city": "New Cairo",
+                             "compound": "Palm Hills"},
+                "property_type": "apartment",
+                "stat_month": "2026-02",
+                "avg_price_per_m2": 40000,
+                "listing_count": 10,
+            },
+            {
+                "location": {"governorate": "Cairo", "city": "New Cairo",
+                             "compound": "Katameya Dunes"},
+                "property_type": "villa",
+                "stat_month": "2026-02",
+                "avg_price_per_m2": 60000,
+                "listing_count": 5,
+            },
+        ]
 
 
 class _FakeLocationsRepo:
@@ -173,14 +191,22 @@ class TestBuildQuestionnaire:
             "Generate a market report",
             max_questions=4,
         )
+        # The notes question always closes the questionnaire
+        # (Addition 2); location/property_type render as multi
+        # (Addition 1).
         keys = [q.key for q in survey.questions]
         assert keys == [
-            "location", "property_type", "price_range", "delivery_year_min",
+            "location", "property_type", "price_range", "notes",
         ]
         location_q = survey.questions[0]
+        assert location_q.kind == "multi"
         assert location_q.options == [
             "New Cairo", "Sheikh Zayed", "Palm Hills",
         ]  # live facet values, not model inventions
+        notes_q = survey.questions[-1]
+        assert notes_q.key == "notes"
+        assert notes_q.kind == "text"
+        assert notes_q.optional is True
 
     async def test_known_criteria_skip_their_columns(self, db_env):
         pool = _QuestionnairePool(["location", "price_range"])
@@ -194,6 +220,7 @@ class TestBuildQuestionnaire:
         keys = [q.key for q in survey.questions]
         assert "location" not in keys
         assert "property_type" in keys
+        assert keys[-1] == "notes"  # always present
 
     async def test_deterministic_floor_without_a_pool(self, db_env):
         survey = await build_report_questionnaire(

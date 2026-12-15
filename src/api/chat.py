@@ -24,7 +24,8 @@ and status) → ``block`` (per envelope block, the moment it is ready) →
 ``done`` (the authoritative full envelope) | ``error``. Comment
 heartbeats keep proxies from idling the stream during slow turns. Live
 ``block`` events show progress in arrival order; ``done`` carries the
-canonical block order (text first) — the frontend renders live and
+canonical block order (artifacts first, the synthesis text last,
+below the generated blocks) — the frontend renders live and
 re-renders from ``done``.
 
 **Quotas** (``core/rate_limit.py``): every repeatable action is metered
@@ -60,6 +61,7 @@ from fastapi.responses import PlainTextResponse, StreamingResponse
 
 from src.agent.blocks import (
     ChatEnvelope,
+    CompletedSurveyBlock,
     EVENT_DONE,
     EVENT_ERROR,
     EVENT_MESSAGE_START,
@@ -465,7 +467,12 @@ async def submit_survey(
 
     Serves both state machines: the criteria survey (resumes into a
     property search) and the report tool's questionnaire (resumes into
-    the report generate leg)."""
+    the report generate leg).
+
+    The answers are NOT displayed as a chat user message (Addition 3):
+    they go straight to the model, and the user message row carries a
+    compact ``completed_survey`` block instead — a clickable record of
+    the choices the chat stack can expand."""
     identity = deps.identity
 
     # Ownership/phase check first (M4): a session with no pending
@@ -479,12 +486,31 @@ async def submit_survey(
 
     await deps.limiter.check_and_increment("messages", identity.user_key)
 
+    # Which state machine is answering (the block's header copy + the
+    # answer-mapping below).
+    is_report_questionnaire = state.pending_report_survey is not None
+    pending = (
+        state.pending_report_survey
+        if is_report_questionnaire
+        else state.pending_survey
+    ) or {}
+
+    # The completed-survey block rides the user message row (Addition
+    # 3): the history reload replays it, never a raw answers dump.
+    completed = CompletedSurveyBlock(
+        survey_id=str(payload.survey_id or pending.get("id") or "sq"),
+        kind="report" if is_report_questionnaire else "criteria",
+        prompt=str(pending.get("prompt") or ""),
+        answers=dict(payload.answers),
+    ).model_dump()
+
     async with deps.session_factory() as session:
         repo = ChatRepository(session)
         await repo.add_message(
             session_id,
             role="user",
             content=json.dumps(payload.answers, ensure_ascii=False),
+            blocks=[completed],
         )
 
     # The structured path carries its own routing: the API knows this
@@ -496,7 +522,6 @@ async def submit_survey(
     # questionnaire always resumes into the report's generate leg.
     # _execute_turn re-applies the answers to its own freshly-loaded
     # state; applying here too is idempotent.
-    is_report_questionnaire = state.pending_report_survey is not None
     if is_report_questionnaire:
         from src.agent.tools.report_gen import apply_report_answers
 
@@ -517,6 +542,7 @@ async def submit_survey(
         survey_answers=payload.answers,
         on_event=None,
         intent_hint=intent_hint,
+        user_blocks=[completed],
     )
     return json.loads(envelope.model_dump_json())
 
@@ -712,6 +738,7 @@ async def _execute_turn(
     on_event: Callable[[str, dict[str, Any]], Any] | None,
     intent_hint: str | None = None,
     attachments: list[dict[str, Any]] | None = None,
+    user_blocks: list[dict[str, Any]] | None = None,
 ) -> ChatEnvelope:
     """The shared turn core: load state → run graph → persist → envelope.
 
@@ -720,6 +747,10 @@ async def _execute_turn(
     they happen. ``attachments`` are the turn's resolved attachment
     descriptors (already persisted on the user message row) — they ride
     the tool context so the semantic-search tool can embed image files.
+    ``user_blocks`` are blocks already persisted on the user message row
+    (the completed-survey record, Addition 3) — they lead the envelope
+    so the client renders the clickable record where the user message
+    would have stood.
     """
     started = time.monotonic()
     state = await _load_state(deps, session_id, identity)
@@ -787,12 +818,16 @@ async def _execute_turn(
     envelope = ChatEnvelope(
         session_id=session_id,
         message_id=message_id,
-        blocks=turn.blocks,  # type: ignore[arg-type]
+        # The completed-survey record (already on the user message row)
+        # leads the turn's blocks — the client renders it as the
+        # clickable stack entry where the answers' user message would
+        # have stood (Addition 3).
+        blocks=[*(user_blocks or []), *turn.blocks],  # type: ignore[arg-type,list-item]
         usage=UsageBlock(
             model=turn.models_used[-1] if turn.models_used else None,
             provider=turn.provider,
             ms=int((time.monotonic() - started) * 1000),
-            blocks=len(turn.blocks),
+            blocks=len(user_blocks or []) + len(turn.blocks),
             tool_calls=len(turn.tool_events),
             llm_calls=turn.llm_calls,
         ),

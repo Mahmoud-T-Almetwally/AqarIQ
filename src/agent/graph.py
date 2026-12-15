@@ -133,7 +133,8 @@ logger = get_logger(__name__)
 
 # Intent → ordered tool plan. Chart and report tools perform their own
 # queries (there is no data-query tool), so ``market_stats`` is one
-# chart_gen leg with the canonical trend call, and ``generate_chart``
+# chart_gen leg with the canonical snapshot call (no time axis exists:
+# the database holds a single stats snapshot), and ``generate_chart``
 # expands dynamically into the multi-chart phase. The report tool's
 # leg (questionnaire or generate) is resolved per turn from the state.
 _TOOL_PLANS: dict[str, tuple[str, ...]] = {
@@ -241,6 +242,15 @@ class AgentGraph:
 
         # ── 2. Intent: the decision model (loop step 2) ─────────────
         state.push_history(ROLE_USER, message)
+        # Image attachments make the turn a visual query — the router
+        # forces semantic_search (the only tool that embeds the photo).
+        image_count = sum(
+            1
+            for a in (context.shared.get("attachments") or [])
+            if isinstance(a, Mapping)
+            and str(a.get("ext") or "").lower()
+            in (".jpg", ".jpeg", ".png")
+        )
         if intent_hint is not None:
             intent_result = IntentResult(
                 intent=intent_hint,
@@ -256,6 +266,7 @@ class AgentGraph:
                 pending_survey=(
                     state.phase == PHASE_AWAITING_CRITERIA and bool(state.pending_survey)
                 ),
+                image_attachments=image_count,
             )
         result.intent_source = intent_result.source
         state.intent_confidence = 1.0 - intent_result.ambiguity
@@ -405,8 +416,9 @@ class AgentGraph:
                 tool_outputs.append(event["tool_output"])
                 result.llm_calls += event["llm_calls"]
                 # Live block events: each artifact streams the moment it
-                # exists (the frontend renders progressively; `done` carries
-                # the canonical order).
+                # exists (the frontend renders progressively; `done`
+                # carries the canonical order — artifacts first, then
+                # the synthesis text below them).
                 for block in event["blocks"]:
                     blocks.append(block)
                     await self._emit_block(block)
@@ -452,12 +464,16 @@ class AgentGraph:
             result.models_used.append(model)
             result.provider = provider
         if synthesis_md:
-            blocks.insert(0, TextBlock(md=synthesis_md).model_dump())
+            # The stack order (Addition 4): artifacts first, then the
+            # model's brief message below them — a chart/report turn
+            # reads as [generated block] → [commentary], matching the
+            # completed-survey block's stack behavior.
+            blocks.append(TextBlock(md=synthesis_md).model_dump())
             state.push_history(ROLE_ASSISTANT, synthesis_md)
         else:
             # LLM unavailable: the artifacts speak for themselves.
             fallback = _artifacts_fallback_text(blocks, language=language)
-            blocks.insert(0, TextBlock(md=fallback).model_dump())
+            blocks.append(TextBlock(md=fallback).model_dump())
             state.push_history(ROLE_ASSISTANT, fallback)
 
         for block in blocks:
@@ -685,13 +701,13 @@ class AgentGraph:
                 )
             except Exception:  # noqa: BLE001 - bad JSON → floor
                 logger.warning("chart.planning_bad_json")
-        # The floor: one canonical trend chart, the decision model's
-        # type pick (or line).
+        # The floor: the canonical snapshot leaderboard (no time axis
+        # exists — single stats snapshot; see queries.VALID_PAIRS).
         return [
             {
-                "x": "month",
+                "x": "compound",
                 "y": "avg_price_per_m2",
-                "type": intent.chart_type or "line",
+                "type": intent.chart_type or "hbar",
                 "filters": {},
             }
         ]
@@ -865,17 +881,18 @@ class AgentGraph:
     ) -> dict[str, Any]:
         """Per-tool arguments from the intent decision + message.
 
-        ``chart_gen`` receives the canonical trend call (the
+        ``chart_gen`` receives the canonical snapshot call (the
         ``market_stats`` turn: the chart tool performs its own query,
-        with the session criteria riding as the filter base);
+        with the session criteria riding as the filter base — no time
+        axis exists while the database holds a single stats snapshot);
         ``report_gen`` receives the message plus its current leg; the
         search tools receive the message for logging/summarization.
         """
         if tool_name == "chart_gen":
             return {
-                "x": "month",
+                "x": "compound",
                 "y": "avg_price_per_m2",
-                "type": intent.chart_type or "line",
+                "type": intent.chart_type or "hbar",
                 "filters": {},
             }
         if tool_name == "report_gen":
@@ -1122,7 +1139,12 @@ def _blocks_from_tool_output(
             ReportBlock(
                 report_id=str(report_id) if report_id is not None else None,
                 title=output.get("title"),
-                md=output.get("md") or "",
+                # The display markdown (chart fences de-fenced): the
+                # charts stream as their own live blocks beside this
+                # one, so the report body must not render them again
+                # (the double-render bug). Falls back to the raw md for
+                # older tool results without the display form.
+                md=output.get("display_md") or output.get("md") or "",
                 pdf_url=None,
             ).model_dump()
         )

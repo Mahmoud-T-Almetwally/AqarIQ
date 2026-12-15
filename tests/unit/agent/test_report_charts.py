@@ -17,16 +17,19 @@ from src.agent.tools.report_gen import (
 )
 
 DATA = {
-    # The month × avg_price_per_m2 dataset (queries.run_query shape).
-    "trend": {
-        "kind": "timeseries",
-        "title": "Avg EGP/m² — New Cairo (all types)",
-        "labels": ["2026-01", "2026-02"],
+    # The compound × avg_price_per_m2 dataset (queries.run_query shape —
+    # the snapshot leaderboard; no time axis exists).
+    "areas": {
+        "kind": "categorical",
+        "title": "Avg EGP/m² by compound — New Cairo (all types)",
+        "labels": ["Palm Hills", "Katameya Dunes"],
         "series": [
-            {"label": "New Cairo", "data": [50.0, 52.0]},
+            {"label": "Avg EGP/m² — New Cairo (all types)",
+             "data": [50.0, 52.0]},
         ],
         "unit": "EGP/m² (thousands)",
-        "summary": {"series": [{"label": "New Cairo", "latest": 52.0}]},
+        "summary": {"by_compound": {"Palm Hills": 50.0,
+                                    "Katameya Dunes": 52.0}},
     },
     # The price_band × count dataset.
     "bands": {
@@ -58,28 +61,26 @@ class TestChartFence:
 
 
 class TestBuildArtifacts:
-    def test_trend_and_bands_charts(self):
+    def test_areas_and_bands_charts(self):
         charts = build_report_charts(DATA)
-        assert set(charts) == {"trend", "bands"}
-        assert charts["trend"]["config"]["type"] == "line"
-        assert charts["trend"]["config"]["data"]["labels"] == [
-            "2026-01",
-            "2026-02",
+        assert set(charts) == {"areas", "bands"}
+        # The leaderboard renders as a horizontal bar.
+        assert charts["areas"]["config"]["type"] == "bar"
+        assert charts["areas"]["config"]["options"]["indexAxis"] == "y"
+        assert charts["areas"]["config"]["data"]["labels"] == [
+            "Palm Hills", "Katameya Dunes",
         ]
-        assert charts["trend"]["config"]["data"]["datasets"][0]["label"] == (
-            "New Cairo"
-        )
         assert charts["bands"]["config"]["type"] == "bar"
         assert charts["bands"]["config"]["data"]["labels"] == [
             "0-1m", "2.5m-5m", "5m-10m",
         ]
 
     def test_no_charts_without_data(self):
-        assert build_report_charts({"trend": None, "bands": None}) == {}
+        assert build_report_charts({"areas": None, "bands": None}) == {}
 
     def test_empty_datasets_produce_no_charts(self):
         assert build_report_charts(
-            {"trend": {"empty": True}, "bands": {"empty": True}}
+            {"areas": {"empty": True}, "bands": {"empty": True}}
         ) == {}
 
     def test_tables_from_price_stats_and_bands(self):
@@ -97,18 +98,18 @@ class TestAssembleReport:
         charts = build_report_charts(DATA)
         tables = build_report_tables(DATA)
         markdown = (
-            "# Report\n\n## Price analysis\n\n{{chart:trend}}\n\n"
+            "# Report\n\n## Price analysis\n\n{{chart:areas}}\n\n"
             "{{table:price_stats}}\n\n## Takeaways\n\nDone."
         )
         assembled = assemble_report_markdown(markdown, charts, tables)
-        assert "{{chart:trend}}" not in assembled
+        assert "{{chart:areas}}" not in assembled
         assert "```chart" in assembled
         assert "| min_price | 900000 |" in assembled
-        # trend placed by the writer; bands (unused) appended once —
+        # areas placed by the writer; bands (unused) appended once —
         # and the placed chart is not duplicated into the appendix.
         assert assembled.count("```chart") == 2
         assert assembled.count(
-            '"title":"Avg EGP/m² — New Cairo (all types)"'
+            '"title":"Avg EGP/m² by compound — New Cairo (all types)"'
         ) == 1
 
     def test_unused_artifacts_land_in_appendix(self):
@@ -132,7 +133,7 @@ class TestAssembleReport:
 
     def test_marker_whitespace_tolerated(self):
         assembled = assemble_report_markdown(
-            "# R\n\n{{ chart:trend }}\n",
+            "# R\n\n{{ chart:areas }}\n",
             build_report_charts(DATA),
             {},
         )

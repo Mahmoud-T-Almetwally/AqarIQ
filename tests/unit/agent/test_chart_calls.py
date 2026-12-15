@@ -89,10 +89,15 @@ class TestBuilders:
 
 class TestResolveColumn:
     def test_exact_and_alias(self):
-        assert resolve_column("month") == "month"
-        assert resolve_column("time") == "month"
+        assert resolve_column("compound") == "compound"
+        assert resolve_column("city") == "city"
         assert resolve_column("price_per_sqm") == "avg_price_per_m2"
         assert resolve_column("listings") == "count"
+
+    def test_month_time_do_not_resolve(self):
+        # Single-snapshot database: no time axis exists.
+        assert resolve_column("month") is None
+        assert resolve_column("time") is None
 
     def test_plural_and_case_tolerant(self):
         assert resolve_column("City") == "city"
@@ -111,18 +116,26 @@ class TestResolveColumn:
 class TestParseChartCall:
     def test_valid_call_passes_untouched(self):
         parsed = parse_chart_call(
-            {"x": "month", "y": "avg_price_per_m2", "type": "line",
+            {"x": "compound", "y": "avg_price_per_m2", "type": "hbar",
              "filters": {}}
         )
         assert parsed.ok
-        assert parsed.spec.x == "month"
+        assert parsed.spec.x == "compound"
         assert parsed.spec.y == "avg_price_per_m2"
-        assert parsed.spec.chart_type == "line"
+        assert parsed.spec.chart_type == "hbar"
         assert parsed.corrections == []
+
+    def test_month_trend_call_is_rejected_with_redirect(self):
+        parsed = parse_chart_call(
+            {"x": "month", "y": "avg_price_per_m2", "type": "line",
+             "filters": {}}
+        )
+        assert not parsed.ok
+        assert any("no time axis" in e for e in parsed.errors)
 
     def test_x_equals_y_is_an_error(self):
         parsed = parse_chart_call(
-            {"x": "month", "y": "month", "type": "line", "filters": {}}
+            {"x": "compound", "y": "compound", "type": "bar", "filters": {}}
         )
         assert not parsed.ok
         assert any("cannot be the same" in e for e in parsed.errors)
@@ -132,7 +145,9 @@ class TestParseChartCall:
             {"x": "city", "y": "city", "type": "bar", "filters": {}}
         ).best_effort()
         assert spec.x == "city"
-        assert spec.y == "count"  # the default measure for a dimension
+        # The default measure for a location dimension is the
+        # snapshot leaderboard's avg EGP/m².
+        assert spec.y == "avg_price_per_m2"
 
     def test_unknown_columns_are_errors_with_the_vocabulary(self):
         parsed = parse_chart_call(
@@ -145,15 +160,22 @@ class TestParseChartCall:
         spec = parse_chart_call(
             {"x": "vibes", "y": "feelings", "type": "bar", "filters": {}}
         ).best_effort()
-        assert (spec.x, spec.y) == ("month", "avg_price_per_m2")
+        assert (spec.x, spec.y) == ("compound", "avg_price_per_m2")
+
+    def test_month_call_best_effort_falls_to_snapshot_leaderboard(self):
+        spec = parse_chart_call(
+            {"x": "month", "y": "avg_price_per_m2", "type": "line",
+             "filters": {}}
+        ).best_effort()
+        assert (spec.x, spec.y) == ("compound", "avg_price_per_m2")
 
     def test_column_aliases_are_corrected_not_errored(self):
         parsed = parse_chart_call(
-            {"x": "time", "y": "price_per_sqm", "type": "area",
+            {"x": "compounds", "y": "price_per_sqm", "type": "bar",
              "filters": {}}
         )
         assert parsed.ok
-        assert parsed.spec.x == "month"
+        assert parsed.spec.x == "compound"
         assert parsed.spec.y == "avg_price_per_m2"
         assert any("x:" in c for c in parsed.corrections)
 
@@ -168,21 +190,23 @@ class TestParseChartCall:
 
     def test_invalid_pair_is_an_error_listing_valid_pairs(self):
         parsed = parse_chart_call(
-            {"x": "month", "y": "count", "type": "bar", "filters": {}}
+            {"x": "finishing", "y": "avg_price_per_m2", "type": "bar",
+             "filters": {}}
         )
         assert not parsed.ok
         assert any("no data source" in e for e in parsed.errors)
 
     def test_invalid_pair_best_effort_keeps_x_defaults_y(self):
         spec = parse_chart_call(
-            {"x": "month", "y": "count", "type": "bar", "filters": {}}
+            {"x": "finishing", "y": "avg_price_per_m2", "type": "bar",
+             "filters": {}}
         ).best_effort()
-        assert spec.x == "month"
-        assert spec.y == "avg_price_per_m2"
+        assert spec.x == "finishing"
+        assert spec.y == "count"
 
     def test_unknown_type_is_an_error(self):
         parsed = parse_chart_call(
-            {"x": "month", "y": "avg_price_per_m2", "type": "histogram",
+            {"x": "compound", "y": "avg_price_per_m2", "type": "histogram",
              "filters": {}}
         )
         assert not parsed.ok
@@ -190,19 +214,18 @@ class TestParseChartCall:
 
     def test_unknown_type_best_effort_uses_source_default(self):
         spec = parse_chart_call(
-            {"x": "month", "y": "avg_price_per_m2", "type": "histogram",
+            {"x": "compound", "y": "avg_price_per_m2", "type": "histogram",
              "filters": {}}
         ).best_effort()
-        assert spec.chart_type == "line"
+        assert spec.chart_type == "hbar"
 
     def test_shape_mismatch_is_corrected_not_errored(self):
-        # A pie of a time series cannot exist: the type is corrected.
+        # A pie of a scatter cannot exist: the type is corrected.
         parsed = parse_chart_call(
-            {"x": "month", "y": "avg_price_per_m2", "type": "pie",
-             "filters": {}}
+            {"x": "size_m2", "y": "price_egp", "type": "pie", "filters": {}}
         )
         assert parsed.ok
-        assert parsed.spec.chart_type == "line"
+        assert parsed.spec.chart_type == "scatter"
         assert any("cannot show" in c for c in parsed.corrections)
 
     def test_scatter_type_over_categorical_is_corrected(self):
@@ -214,7 +237,7 @@ class TestParseChartCall:
 
     def test_filters_errors_ride_along(self):
         parsed = parse_chart_call(
-            {"x": "month", "y": "avg_price_per_m2", "type": "line",
+            {"x": "compound", "y": "avg_price_per_m2", "type": "hbar",
              "filters": {"budget": "banana"}}
         )
         assert not parsed.ok
@@ -222,7 +245,7 @@ class TestParseChartCall:
 
     def test_filters_corrections_ride_along(self):
         parsed = parse_chart_call(
-            {"x": "month", "y": "avg_price_per_m2", "type": "line",
+            {"x": "compound", "y": "avg_price_per_m2", "type": "hbar",
              "filters": {"budget": "5M"}}
         )
         assert parsed.ok
@@ -231,7 +254,7 @@ class TestParseChartCall:
     def test_session_criteria_ride_as_the_filter_base(self):
         criteria = Criteria(budget_max_egp=7_000_000, property_types=["villa"])
         parsed = parse_chart_call(
-            {"x": "month", "y": "avg_price_per_m2", "type": "line",
+            {"x": "compound", "y": "avg_price_per_m2", "type": "hbar",
              "filters": {}},
             base_criteria=criteria,
         )
@@ -242,7 +265,7 @@ class TestParseChartCall:
     def test_call_filters_narrow_the_session_base(self):
         criteria = Criteria(budget_max_egp=7_000_000)
         parsed = parse_chart_call(
-            {"x": "month", "y": "avg_price_per_m2", "type": "line",
+            {"x": "compound", "y": "avg_price_per_m2", "type": "hbar",
              "filters": {"budget": "3M"}},
             base_criteria=criteria,
         )
@@ -252,7 +275,7 @@ class TestParseChartCall:
     def test_non_object_call_is_an_error(self):
         parsed = parse_chart_call("draw me a chart")
         assert not parsed.ok
-        assert parsed.spec.x == "month"  # salvageable default exists
+        assert parsed.spec.x == "compound"  # salvageable default exists
 
 
 # ---------------------------------------------------------------------------
@@ -265,22 +288,26 @@ class _FakeMarketStatsRepo:
         pass
 
     async def series(self, **kwargs):
+        return []
+
+    async def summary(self, **kwargs):
+        # The snapshot leaderboard: one row per (location, type).
         return [
             {
                 "location": {"governorate": "Cairo", "city": "New Cairo",
-                             "compound": None},
-                "property_type": "all",
-                "points": [
-                    {"stat_month": "2026-01", "avg_price_per_m2": 50000,
-                     "listing_count": 10},
-                    {"stat_month": "2026-02", "avg_price_per_m2": 52000,
-                     "listing_count": 12},
-                ],
-            }
+                             "compound": "Palm Hills"},
+                "property_type": "apartment",
+                "avg_price_per_m2": 32000,
+                "listing_count": 40,
+            },
+            {
+                "location": {"governorate": "Cairo", "city": "New Cairo",
+                             "compound": "Katameya Dunes"},
+                "property_type": "villa",
+                "avg_price_per_m2": 64000,
+                "listing_count": 12,
+            },
         ]
-
-    async def summary(self, **kwargs):
-        return []
 
 
 class _FakeLocationsRepo:
@@ -339,16 +366,20 @@ class TestChartGenTool:
         result = await chart_gen(
             context,
             AgentState(session_id="s"),
-            {"x": "month", "y": "avg_price_per_m2", "type": "line",
+            {"x": "compound", "y": "avg_price_per_m2", "type": "hbar",
              "filters": {}},
         )
         assert result["empty"] is False
-        assert result["config"]["type"] == "line"
-        assert result["config"]["data"]["labels"] == ["2026-01", "2026-02"]
-        assert result["x"] == "month"
-        assert result["summary"]["series"][0]["latest"] == 52.0
+        assert result["config"]["type"] == "bar"
+        assert result["config"]["data"]["labels"] == [
+            "Katameya Dunes", "Palm Hills"
+        ]
+        assert result["x"] == "compound"
+        # Weighted avg over the two rows (EGP/m² in thousands).
+        assert result["summary"]["by_compound"]["Palm Hills"] == 32.0
+        # The leaderboard sorts by weighted avg (Katameya first).
         # The dataset rides the shared scratch for sibling tools.
-        assert context.shared["last_dataset"]["kind"] == "timeseries"
+        assert context.shared["last_dataset"]["kind"] == "categorical"
 
     async def test_invalid_call_goes_through_the_floor(self, chart_env):
         """Direct registry use: an invalid call still produces a valid
@@ -359,11 +390,12 @@ class TestChartGenTool:
         result = await chart_gen(
             context,
             AgentState(session_id="s"),
-            {"x": "month", "y": "month", "type": "pie", "filters": {}},
+            {"x": "month", "y": "month", "type": "scatter", "filters": {}},
         )
         assert result["empty"] is False
-        # pie over a timeseries was corrected to line by the floor.
-        assert result["chart_type"] == "line"
+        # The month call fell to the snapshot leaderboard; a scatter
+        # over categorical data was corrected to hbar by the floor.
+        assert result["chart_type"] == "hbar"
         assert result["corrections"]  # the fix is on the record
 
     async def test_no_database_is_empty_not_error(self):
@@ -371,7 +403,7 @@ class TestChartGenTool:
         result = await chart_gen(
             context,
             AgentState(session_id="s"),
-            {"x": "month", "y": "avg_price_per_m2", "type": "line",
+            {"x": "compound", "y": "avg_price_per_m2", "type": "hbar",
              "filters": {}},
         )
         assert result["empty"] is True

@@ -24,9 +24,9 @@ The rewrite split them along the loop's layers:
 * **Synthesis** — the conversational answer: grounded in tool outputs,
   never inventing listings or numbers.
 * **Report** — long-form market analysis; the model may place chart and
-  table markers (``{{chart:trend}}`` …) that the report tool replaces
-  with real, tool-computed data (§4 report tool: queries and chart
-  generation *within the file*).
+  table markers (``{{chart:areas}}`` / ``{{chart:bands}}`` …) that the
+  report tool replaces with real, tool-computed data (§4 report tool:
+  queries and chart generation *within the file*).
 
 Every prompt carries the same hard rules: answer in the user's
 language, money in EGP, no invented facts, no property PII beyond what
@@ -43,7 +43,7 @@ from src.agent.llm.sr import choice_question, noul_question, score_question
 # The canonical intent vocabulary (graph routes on these).
 INTENTS: tuple[str, ...] = (
     "property_search",    # find units → db_search carousel
-    "market_stats",       # price/m² trends, comparisons → chart_gen (trend)
+    "market_stats",       # price/m² levels, comparisons → chart_gen (leaderboard)
     "generate_chart",     # explicit "ارسم/اعمل جراف" → the multi-chart phase
     "generate_report",    # long-form analysis → report_gen (deep_synthesis)
     "semantic_search",    # fuzzy lifestyle queries → semantic_search
@@ -124,8 +124,8 @@ def build_intent_questions() -> dict[str, dict[str, Any]]:
                     "like budget, location, rooms, size, delivery year"
                 ),
                 "market_stats": (
-                    "asking about market prices, averages, price per m², "
-                    "trends, or comparing areas/compounds"
+                    "asking about market prices, averages, price per m² "
+                    "levels, or comparing areas/compounds"
                 ),
                 "generate_chart": (
                     "explicitly asking for a chart, graph, plot or "
@@ -137,7 +137,9 @@ def build_intent_questions() -> dict[str, dict[str, Any]]:
                 ),
                 "semantic_search": (
                     "a lifestyle or vibe description of a home (quiet, "
-                    "cozy, view, for newlyweds) rather than concrete filters"
+                    "cozy, view, for newlyweds) rather than concrete "
+                    "filters, OR any message with attached_images > 0 "
+                    "(find units similar to the photo)"
                 ),
                 "survey_response": (
                     "answering questions the assistant just asked "
@@ -177,21 +179,27 @@ def build_intent_questions() -> dict[str, dict[str, Any]]:
             "If the assistant should draw a chart for this request, which "
             "chart type fits the data best?",
             {
-                "line": "a trend over time (months, quarters)",
-                "bar": "comparing quantities across categories (areas, types)",
-                "hbar": "comparing many categories horizontally (top areas)",
+                "hbar": "comparing many categories horizontally (top "
+                        "compounds or areas by avg price)",
+                "bar": "comparing quantities across categories (areas, "
+                       "types, price bands)",
                 "scatter": "the relationship between two numeric variables "
                            "(price vs size)",
                 "pie": "shares of a whole (type mix of matches)",
                 "doughnut": "shares of a whole, modern ring style",
-                "area": "a trend over time with emphasis on volume",
+                "line": "an ordered axis (rare on snapshot data)",
+                "area": "an ordered axis with volume emphasis (rare on "
+                        "snapshot data)",
             },
         ),
     }
 
 
 def build_intent_state(
-    user_message: str, criteria_known: str, pending_survey: bool = False
+    user_message: str,
+    criteria_known: str,
+    pending_survey: bool = False,
+    image_attachments: int = 0,
 ) -> dict[str, Any]:
     """The compact state the decision model reads (state-once budget).
 
@@ -199,11 +207,16 @@ def build_intent_state(
     history (the request's state is capped at 32K characters; we send a
     few hundred). ``pending_survey`` tells the model when an answer is
     expected, which makes the ``survey_response`` option concrete.
+    ``image_attachments`` counts the message's attached image files: a
+    photo is a *visual* query ("find units like this") — the state says
+    so, so the decision routes to semantic_search instead of a
+    keyword-shaped guess.
     """
     return {
         "assistant_role": "Egyptian real-estate assistant (AqarIQ)",
         "known_criteria": criteria_known or "{}",
         "survey_pending": "yes" if pending_survey else "no",
+        "attached_images": image_attachments,
         "latest_message": user_message,
     }
 
@@ -265,21 +278,24 @@ conversation context provided. Structure:
 
 REPORT_SYSTEM_PROMPT = """\
 You are a senior real-estate market analyst for Egypt. Write a structured
-market report in Markdown from the data provided (market stats series,
+market report in Markdown from the data provided (market stats snapshot,
 price statistics, sample listings). Rules:
 
 - Start with "# <Area> — <Type> market report" then sections: "## Market
   overview", "## Price analysis", "## Supply snapshot", "## Takeaways".
-- Use only the numbers provided. Cite the months and the sample counts
-  the data gives (e.g. "based on 42 listings, Oct 2026"). Never invent
-  data; where data is missing, state the gap plainly.
+- Use only the numbers provided. Cite the sample counts the data gives
+  (e.g. "based on 42 listings"). Never invent data; where data is
+  missing, state the gap plainly. Do not describe trends over time —
+  the data is a single snapshot, so describe levels and comparisons,
+  never a direction.
 - 300-600 words. Money in EGP, price per m² as "EGP/m²".
 - Write in the user's language (Arabic queries get an Arabic report).
 - Markdown only: headings, short paragraphs, one bullet list maximum.
 - You may place these markers on their own line where a chart or table
-  belongs: {{chart:trend}} (price/m² trend over months), {{chart:bands}}
-  (price distribution of matching properties), {{table:price_stats}}
-  (key price statistics), {{table:summary}} (per-area summary rows).
+  belongs: {{chart:areas}} (avg EGP/m² per compound — the snapshot
+  leaderboard), {{chart:bands}} (price distribution of matching
+  properties), {{table:price_stats}} (key price statistics),
+  {{table:summary}} (per-band supply rows).
   The system replaces each marker with a real chart or data table
   computed from the same data — do not write your own numbers inside
   them, and use each marker at most once.
@@ -519,12 +535,14 @@ is a JSON object:
 - x (dimension): one of {dimensions}.
 - y (measure): one of {measures}. y can NEVER be the same as x.
 - Valid (x, y) pairs ONLY — every pair with a data source: {pairs}. \
-Any other combination has no data source and will be rejected. When x \
-is the month time axis, y must be avg_price_per_m2; counts pair with \
-the non-month dimensions; (size_m2, price_egp) is the scatter pair.
-- type: one of {types}. Scatter only fits (size_m2, price_egp); line/\
-area fit time trends; pie/doughnut fit shares of a whole; bar/hbar fit \
-comparisons.
+Any other combination has no data source and will be rejected. There is \
+NO month/time axis (the database holds a single stats snapshot): a \
+"price over time" request charts the per-compound avg instead. Counts \
+pair with the dimensions; (size_m2, price_egp) is the scatter pair.
+- type: one of {types}. Scatter only fits (size_m2, price_egp); bar/\
+hbar fit comparisons and leaderboards; pie/doughnut fit shares of a \
+whole; line/area are only sensible for ordered axes (use them sparingly \
+on the snapshot data).
 - filters: any of price_min, price_max (EGP integers), property_type \
 (list), compounds, cities, governorates (lists of names), bedrooms_min, \
 bedrooms_max, bathrooms_min, bathrooms_max, size_min_m2, size_max_m2, \
@@ -532,7 +550,6 @@ finishing (list), delivery_year_min, delivery_year_max, resale \
 (true/false), payment_scheme (list). Values must be literal (no \
 expressions). The session's known criteria apply automatically — only \
 add filters the user explicitly asked for.
-- months: optional integer 3-24 (month series only).
 
 Reply with ONLY a JSON object: {{"charts": [<call>, ...]}} — one call \
 per chart the user asked for, at most {{max_charts}}. If the user asked \
@@ -569,11 +586,13 @@ Fix every reported error:
 column that is a measure (one of {measures}).
 - The (x, y) pair must have a data source. The ONLY valid pairs are: \
 {pairs}. Any other combination has no data source — choose the closest \
-valid pair that preserves the user's intent (a month time axis pairs \
-with avg_price_per_m2; counts pair with the non-month dimensions; \
+valid pair that preserves the user's intent (a month/time axis has NO \
+valid pair — the database holds a single stats snapshot — so chart \
+the per-compound avg instead; counts pair with the dimensions; \
 (size_m2, price_egp) is the scatter pair).
 - type must be one of {types} (scatter only fits (size_m2, price_egp); \
-pie/doughnut fit shares of a whole; line/area fit time trends).
+bar/hbar fit comparisons and leaderboards; pie/doughnut fit shares of \
+a whole).
 - filters must use valid keys with literal values.
 Keep the user's intent; keep any part of the call that did not fail."""
 
@@ -663,11 +682,15 @@ filter columns. Reply with ONLY a JSON object:
 language, explaining the questionnaire>}
 
 Rules:
-- columns must come from the valid list, at most {max_questions}.
+- columns must come from the valid list, at most {max_questions} (one \
+slot is reserved for the notes question the system always appends).
 - Never re-ask a column the known criteria already answer.
 - Prefer the columns the user's request implies (a location mention → \
 location; a budget mention → price_range).
-- The question VALUES are produced by the system, never by you."""
+- The question VALUES are produced by the system, never by you. \
+Location and property-type questions render as multi-select (several \
+answers at once); the questionnaire always ends with a free-text notes \
+question the system appends."""
 
 
 def build_report_questionnaire_messages(

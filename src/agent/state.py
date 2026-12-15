@@ -137,6 +137,12 @@ class Criteria(BaseModel):
                 extras[key] = value
                 continue
             existing = data.get(key, extras.get(key))
+            # A list slot must never hold a scalar: a bare string
+            # answer ("compounds": "North Investors") is one item,
+            # never one-character-per-item on a later iteration (the
+            # serializer warning + the filter that matched nothing).
+            if isinstance(existing, list) and isinstance(value, str):
+                value = [value]
             if isinstance(existing, list) and isinstance(value, list):
                 merged = list(existing)
                 for item in value:
@@ -176,6 +182,10 @@ class AgentState:
     # The report tool's pending questionnaire (the multi-turn report's
     # first leg): same resume semantics, its own phase marker.
     pending_report_survey: dict[str, Any] | None = None
+    # Standing free-text notes the user gave through the questionnaire's
+    # always-occurring notes question (Addition 2): course-correction
+    # guidance that rides every later report request in the session.
+    notes: str | None = None
     # Artifacts (charts/reports/property carousels) of the last turns,
     # bounded so a long chat cannot grow the snapshot unboundedly.
     artifacts: list[dict[str, Any]] = field(default_factory=list)
@@ -230,6 +240,7 @@ class AgentState:
             "phase": self.phase,
             "pending_survey": self.pending_survey,
             "pending_report_survey": self.pending_report_survey,
+            "notes": self.notes,
             "artifacts": list(self.artifacts),
             "seq": self.seq,
         }
@@ -263,6 +274,10 @@ class AgentState:
             phase=snapshot.get("phase") or PHASE_COMPLETE,
             pending_survey=snapshot.get("pending_survey"),
             pending_report_survey=snapshot.get("pending_report_survey"),
+            notes=(
+                str(snapshot["notes"])[:2000]
+                if snapshot.get("notes") else None
+            ),
             artifacts=[
                 a for a in snapshot.get("artifacts", []) if isinstance(a, dict)
             ],

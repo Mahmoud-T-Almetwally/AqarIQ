@@ -29,11 +29,13 @@ import type {
   ChatEnvelope,
   ChatSessionInfo,
   ChatQuota,
+  CompletedSurveyBlock,
   SurveyBlock,
   ToolEvent,
 } from "../types/api";
 import { Markdown } from "../components/Markdown";
 import {
+  CompletedSurveyWidget,
   PropertiesCarousel,
   ReportWidget,
   SurveyForm,
@@ -57,6 +59,9 @@ interface Turn {
   /** user text or assistant blocks */
   content?: string;
   blocks?: ChatBlock[];
+  /** A user turn that was a survey answer: the clickable completed
+   * survey record replaces the ordinary message bubble (Addition 3). */
+  surveyRecord?: CompletedSurveyBlock;
   /** files attached to a user turn (upload tickets already resolved) */
   attachments?: PendingAttachment[];
   /** tool run trace for this turn */
@@ -137,6 +142,15 @@ export default function ChatPage() {
       const rebuilt: Turn[] = [];
       for (const m of messages) {
         if (m.role === "user") {
+          // A user turn that carried a completed-survey block renders
+          // as the clickable record, not a text bubble (Addition 3).
+          const record = (m.blocks ?? []).find(
+            (b) => b.type === "completed_survey",
+          );
+          if (record) {
+            rebuilt.push({ role: "user", content: "", surveyRecord: record });
+            continue;
+          }
           rebuilt.push({ role: "user", content: m.content });
         } else {
           rebuilt.push({
@@ -346,13 +360,23 @@ export default function ChatPage() {
       const isReport = surveyBlock.id.startsWith("rq_");
       setSurveySubmitting(true);
       setSurveyOpen(false);
+      // Addition 3: the answers go straight to the model — never a
+      // user message in the chat. The stack instead inserts the
+      // completed-survey block (clickable to review the choices), the
+      // assistant's reply follows below it.
+      const completed: CompletedSurveyBlock = {
+        type: "completed_survey",
+        survey_id: surveyBlock.id,
+        kind: isReport ? "report" : "criteria",
+        prompt: surveyBlock.prompt,
+        answers,
+      };
       setTurns((t) => [
         ...t,
         {
           role: "user" as const,
-          content: `${isReport ? "Report answers" : "Survey answers"}: ${Object.entries(answers)
-            .map(([k, v]) => `${k} = ${v}`)
-            .join(", ")}`,
+          content: "",
+          surveyRecord: completed,
         },
         { role: "assistant" as const, blocks: [], tools: [], streaming: true },
       ]);
@@ -360,14 +384,28 @@ export default function ChatPage() {
       try {
         // The survey endpoint answers JSON (not SSE) — the structured
         // path both surveys share (criteria resume + report resume).
+        // The envelope leads with the same completed-survey block; the
+        // assistant blocks continue below it.
         const envelope = await submitSurvey(sessionId, surveyBlock.id, answers);
+        const lead = envelope.blocks[0];
+        const completedFromServer: CompletedSurveyBlock | null =
+          lead && lead.type === "completed_survey" ? lead : null;
         setTurns((t) => {
           const copy = [...t];
+          const userTurn = copy[copy.length - 2];
+          if (userTurn?.role === "user" && completedFromServer) {
+            copy[copy.length - 2] = {
+              ...userTurn,
+              surveyRecord: completedFromServer,
+            };
+          }
           const last = copy[copy.length - 1];
           if (last?.role === "assistant") {
             copy[copy.length - 1] = {
               ...last,
-              blocks: envelope.blocks,
+              blocks: completedFromServer
+                ? envelope.blocks.slice(1)
+                : envelope.blocks,
               usage: envelope.usage,
               streaming: false,
             };
@@ -722,6 +760,16 @@ function TurnBubble({
   onOpenProperty: (id: number) => void;
 }) {
   if (turn.role === "user") {
+    // A survey-answer turn renders as the completed-survey record
+    // (Addition 3): the clickable stack block, aligned with the flow
+    // (left, like the artifacts) — the chat continues below it.
+    if (turn.surveyRecord) {
+      return (
+        <div className="mb-4 flex flex-col items-start">
+          <CompletedSurveyWidget block={turn.surveyRecord} />
+        </div>
+      );
+    }
     return (
       <div className="mb-4 flex flex-col items-end gap-1.5">
         {turn.attachments && turn.attachments.length > 0 && (

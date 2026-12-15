@@ -390,7 +390,7 @@ export interface ChartBlock {
 
 export interface SurveyQuestion {
   key: string;
-  kind: "slider" | "select" | "boolean";
+  kind: "slider" | "select" | "multi" | "boolean" | "text" | string;
   label: string;
   options: string[];
   min_value: number | null;
@@ -398,6 +398,10 @@ export interface SurveyQuestion {
   step: number | null;
   unit: string | null;
   optional: boolean;
+  /** Free-text questions (kind="text"): the input's placeholder /
+   * pre-fill — the session's standing notes, so the field reminds the
+   * user what they already said. */
+  placeholder?: string | null;
 }
 
 export interface SurveyBlock {
@@ -411,6 +415,18 @@ export interface SurveyBlock {
   questions: SurveyQuestion[];
 }
 
+export interface CompletedSurveyBlock {
+  type: "completed_survey";
+  /** The answered survey's id (`sq_*` / `rq_*`). */
+  survey_id: string;
+  /** Which state machine answered: "criteria" | "report". */
+  kind: string;
+  /** The survey's prompt line (header copy). */
+  prompt: string;
+  /** {question key → answer value} — the as-answered payload. */
+  answers: Record<string, unknown>;
+}
+
 export interface ReportBlock {
   type: "report";
   report_id: string | null;
@@ -419,7 +435,13 @@ export interface ReportBlock {
   pdf_url: string | null;
 }
 
-export type ChatBlock = TextBlock | PropertiesBlock | ChartBlock | SurveyBlock | ReportBlock;
+export type ChatBlock =
+  | TextBlock
+  | PropertiesBlock
+  | ChartBlock
+  | SurveyBlock
+  | CompletedSurveyBlock
+  | ReportBlock;
 
 export interface UsageBlock {
   model: string | null;

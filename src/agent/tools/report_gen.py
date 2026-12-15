@@ -14,12 +14,14 @@ Turn structure (the state machine the graph drives):
    LLM. The user picks values; the answers fold into the session
    criteria and the graph resumes.
 2. **Generate turn** — the tool performs its own market-stats search
-   (the month × avg_price_per_m2 series), computes the price
-   distribution (price_band × count) and price statistics over the
-   filter set, builds the Chart.js configs for the file, then one
+   (the snapshot leaderboard: avg EGP/m² per compound), computes the
+   price distribution (price_band × count) and price statistics over
+   the filter set, builds the Chart.js configs for the file, then one
    ``deep_synthesis`` call writes the Markdown narrative around
-   ``{{chart:trend}}`` / ``{{chart:bands}}`` / ``{{table:*}}`` markers
-   the assembler replaces with the real artifacts.
+   ``{{chart:areas}}`` / ``{{chart:bands}}`` / ``{{table:*}}`` markers
+   the assembler replaces with the real artifacts. There is no trend
+   chart: the database holds a single stats snapshot — a one-point
+   time series is not a chart.
 3. **Edit turns** — a later report request with a report already in
    the session regenerates directly (criteria updates from the
    conversation narrow it), skipping the questionnaire: the multi-turn
@@ -59,8 +61,10 @@ MAX_REPORT_CHARS = 60_000
 MIN_REPORT_CHARS = 200
 
 # The marker vocabulary the writer may place (at most once each); the
-# assembler replaces them with real artifacts.
-CHART_MARKERS = ("trend", "bands")
+# assembler replaces them with real artifacts. No "trend" marker: the
+# database holds a single stats snapshot, so there is no time axis to
+# chart — the per-area leaderboard ("areas") is the market picture.
+CHART_MARKERS = ("areas", "bands")
 TABLE_MARKERS = ("price_stats", "summary")
 _ALL_MARKERS = tuple(
     f"{{{{{kind}}}}}" for kind in (*CHART_MARKERS, *TABLE_MARKERS)
@@ -174,12 +178,14 @@ async def _question_for(
         label = _ARABIC_LABELS.get(column, label)
 
     if column == "location":
+        # Multi-select (Addition 1): narrowing the report to areas X, Y
+        # and Z in one pick, not three rounds.
         options = await _facet_options(context, "city")
         compounds = await _facet_options(context, "compound", limit=6)
         options = options + [c for c in compounds if c not in options]
         return SurveyQuestion(
             key="location",
-            kind="select",
+            kind="multi",
             label=label,
             options=(options or list(_LOCATION_FLOOR))[:12],
         )
@@ -187,7 +193,7 @@ async def _question_for(
         options = await _facet_options(context, "property_type")
         return SurveyQuestion(
             key="property_type",
-            kind="select",
+            kind="multi",
             label=label,
             options=options or list(_TYPE_FLOOR),
         )
@@ -319,13 +325,15 @@ async def build_report_questionnaire(
             logger.warning("report.questionnaire_bad_json")
 
     # Skip columns the criteria already answer; the floor questions fill
-    # any remaining budget.
+    # any remaining budget. One slot of the questions budget is held
+    # back for the always-occurring notes question (Addition 2).
     chosen = [
         c for c in chosen
         if not any(state.criteria.model_dump().get(s) for s in _COLUMN_SLOTS[c])
     ]
+    filter_budget = max(1, max_questions - 1)
     for fallback in ("location", "property_type", "price_range"):
-        if len(chosen) >= max_questions:
+        if len(chosen) >= filter_budget:
             break
         if fallback not in chosen and not any(
             state.criteria.model_dump().get(s) for s in _COLUMN_SLOTS[fallback]
@@ -333,7 +341,7 @@ async def build_report_questionnaire(
             chosen.append(fallback)
 
     questions: list[SurveyQuestion] = []
-    for column in chosen[:max_questions]:
+    for column in chosen[:filter_budget]:
         question = await _question_for(context, column, language)
         if question is not None:
             questions.append(question)
@@ -343,11 +351,37 @@ async def build_report_questionnaire(
         assert question is not None
         questions.append(question)
 
+    # The notes question always closes the questionnaire (Addition 2):
+    # the course-correction channel for when the model's picks miss the
+    # mark — a free-text field the report prompt reads as guidance.
+    questions.append(_notes_question(language, notes=state.notes))
+
     prompt = _ARABIC_PROMPT if language == "ar" else _ENGLISH_PROMPT
     return SurveyBlock(
         id=_questionnaire_id(),
         prompt=prompt,
         questions=questions,
+    )
+
+
+def _notes_question(language: str, notes: str | None) -> SurveyQuestion:
+    """The always-occurring notes question (Addition 2) — a free-text
+    field pre-filled with the session's standing notes, so the user can
+    correct or steer the model's questionnaire picks."""
+    if language == "ar":
+        return SurveyQuestion(
+            key="notes",
+            kind="text",
+            label="أي ملاحظات إضافية أو تعديلات؟ (اختياري)",
+            optional=True,
+            placeholder=(notes or None) and notes[:120] or None,
+        )
+    return SurveyQuestion(
+        key="notes",
+        kind="text",
+        label="Any extra notes or corrections? (optional)",
+        optional=True,
+        placeholder=(notes or None) and notes[:120] or None,
     )
 
 
@@ -365,6 +399,7 @@ def apply_report_answers(
     from src.agent.tools.filters import _KNOWN_CITY_WORDS
 
     mapped: dict[str, Any] = {}
+    notes: str | None = None
     for key, value in dict(answers).items():
         if key == "price_range" and isinstance(value, str):
             for label, low, high in _PRICE_RANGE_OPTIONS:
@@ -378,6 +413,8 @@ def apply_report_answers(
                     "report.questionnaire_bad_price_range", value=value
                 )
         elif key == "location":
+            # Multi-select answers arrive as a list (Addition 1); a bare
+            # string (the single-select shape) still maps to one slot.
             words = (
                 [w for w in value if isinstance(w, str)]
                 if isinstance(value, list)
@@ -392,10 +429,18 @@ def apply_report_answers(
         elif key == "property_type":
             types = value if isinstance(value, list) else [value]
             mapped["property_types"] = types
+        elif key == "notes":
+            # The always-occurring notes answer (Addition 2): standing
+            # course-correction guidance, not a filter slot — it rides
+            # the state and the report prompt, never the criteria.
+            if isinstance(value, str) and value.strip():
+                notes = value.strip()[:2000]
         else:
             mapped[key] = value
     updates = _sanitize_model_criteria(mapped)
     state.criteria.merge(updates)
+    if notes is not None:
+        state.notes = notes
     return updates
 
 
@@ -416,14 +461,20 @@ async def gather_report_data(
     context: ToolContext, state: AgentState
 ) -> dict[str, Any]:
     """Stats-first data gathering for the report — the tool performs
-    its own queries through the shared engine (no data-query tool)."""
+    its own queries through the shared engine (no data-query tool).
+
+    ``areas`` is the snapshot leaderboard (avg EGP/m² per compound —
+    no time axis exists while the database holds a single stats
+    snapshot; ``trend`` stays reserved for a future multi-snapshot
+    database).
+    """
     from src.agent.tools.filters import parse_filters
     from src.agent.tools.queries import run_query
 
     filters = parse_filters({}, base=state.criteria).filters
 
-    trend = await run_query(
-        context, state, {"x": "month", "y": "avg_price_per_m2", "filters": filters}
+    areas = await run_query(
+        context, state, {"x": "compound", "y": "avg_price_per_m2", "filters": filters}
     )
     bands = await run_query(
         context, state, {"x": "price_band", "y": "count", "filters": filters}
@@ -444,7 +495,7 @@ async def gather_report_data(
             total = await repo.count(filters)
 
     return {
-        "trend": None if trend.get("empty") else trend,
+        "areas": None if areas.get("empty") else areas,
         "bands": None if bands.get("empty") else bands,
         "price_stats": price_stats,
         "total": total,
@@ -459,12 +510,11 @@ async def gather_report_data(
 def build_data_context(data: Mapping[str, Any]) -> str:
     """Compact JSON data context for the report prompt (bounded)."""
     context: dict[str, Any] = {}
-    trend = data.get("trend")
-    if isinstance(trend, Mapping):
+    areas = data.get("areas")
+    if isinstance(areas, Mapping):
         context["market_stats"] = {
-            "title": trend.get("title"),
-            "months": trend.get("labels"),
-            "series": trend.get("summary", {}).get("series"),
+            "title": areas.get("title"),
+            "by_compound": (areas.get("summary") or {}).get("by_compound"),
         }
     bands = data.get("bands")
     if isinstance(bands, Mapping):
@@ -538,23 +588,29 @@ def build_report_charts(
 ) -> dict[str, dict[str, Any]]:
     """The report's chart configs, keyed by marker name.
 
-    Built from the tool's own query datasets: ``trend`` (the avg
-    EGP/m² line) and ``bands`` (the price distribution bar). A dataset
-    that came back empty is simply absent — the writer's marker then
-    lands in the appendix only if the artifact exists.
+    Built from the tool's own query datasets: ``areas`` (the avg
+    EGP/m² per-compound leaderboard — the snapshot's market picture)
+    and ``bands`` (the price distribution bar). A dataset that came
+    back empty is simply absent — the writer's marker then lands in
+    the appendix only if the artifact exists.
     """
-    from src.agent.tools.chart_gen import bar_chart_config, line_chart_config
+    from src.agent.tools.chart_gen import bar_chart_config
 
     charts: dict[str, dict[str, Any]] = {}
-    trend = data.get("trend")
-    if isinstance(trend, Mapping) and trend.get("series"):
-        title = str(trend.get("title") or "Avg EGP/m²")
-        config = line_chart_config(
-            title,
-            [str(m) for m in trend.get("labels") or []],
-            list(trend.get("series") or []),
+    areas = data.get("areas")
+    if isinstance(areas, Mapping) and areas.get("series"):
+        labels = [str(label) for label in areas.get("labels") or []]
+        values = [
+            float(v)
+            for v in ((areas.get("series") or [{}])[0].get("data") or [])
+            if v is not None
+        ]
+        title = str(areas.get("title") or "Avg EGP/m² by compound")
+        config = bar_chart_config(
+            title, labels, values, horizontal=True,
+            axis_label="EGP/m² (thousands)",
         )
-        charts["trend"] = {"title": title, "config": config}
+        charts["areas"] = {"title": title, "config": config}
 
     bands = data.get("bands")
     if isinstance(bands, Mapping) and bands.get("series"):
@@ -687,6 +743,36 @@ def assemble_report_markdown(
     return assembled[:MAX_REPORT_CHARS]
 
 
+# A ```chart fence: the whole fenced block (info string through closing
+# fence), so the display form can replace it with a clean reference.
+_CHART_FENCE_RE = re.compile(r"```chart\n.*?\n```", re.DOTALL)
+
+
+def display_markdown(assembled: str, charts: Mapping[str, Any]) -> str:
+    """The chat block's display markdown — chart fences replaced by a
+    plain one-line reference, so the report block never re-renders the
+    charts the same turn already streams as live chart blocks (the
+    double-render bug: the chart rendered outside the report, then a
+    second time inside its markdown).
+
+    The ``md`` file keeps its fenced copies (the download serves them
+    verbatim); only the *inline chat display* de-fences. A chart the
+    writer placed under a heading becomes a small italic line naming
+    the chart, keeping the section structure readable.
+    """
+    def _reference(match: re.Match[str]) -> str:
+        try:
+            payload = json.loads(
+                match.group(0)[len("```chart\n") : -len("\n```")]
+            )
+        except ValueError:
+            return match.group(0)
+        title = str(payload.get("title") or "chart")
+        return f"*[{title} — rendered as the chart above]*"
+
+    return _CHART_FENCE_RE.sub(_reference, assembled)
+
+
 async def persist_report(
     context: ToolContext,
     *,
@@ -751,8 +837,16 @@ async def report_gen(
 
     data = await gather_report_data(context, state)
     data_context = build_data_context(data)
+    # The standing notes (Addition 2) ride the request as user guidance —
+    # the course-correction channel the questionnaire's notes question
+    # collected ("skip off-plan", "focus on resale villas" …).
+    message_with_notes = user_message
+    if state.notes:
+        message_with_notes = (
+            f"{user_message}\n\n[User notes — honor them]\n{state.notes}"
+        )
     markdown, model, provider = await generate_report_markdown(
-        context, user_message, data_context
+        context, message_with_notes, data_context
     )
     charts = build_report_charts(data)
     tables = build_report_tables(data)
@@ -776,6 +870,10 @@ async def report_gen(
         "report_id": report_id,
         "title": title,
         "md": assembled,
+        # The chat block's display markdown: chart fences de-fenced so
+        # the block never re-renders the charts streaming as live chart
+        # blocks beside it (the download serves the fenced md verbatim).
+        "display_md": display_markdown(assembled, charts),
         # Chart configs for the live block stream (the .md carries its
         # own embedded copies in ```chart fences).
         "charts": [
@@ -804,6 +902,7 @@ __all__ = [
     "build_report_questionnaire",
     "build_report_tables",
     "chart_fence",
+    "display_markdown",
     "generate_report_markdown",
     "has_report_artifact",
     "persist_report",

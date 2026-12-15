@@ -572,8 +572,8 @@ class FakePool:
             "chart_type": DecisionAnswer(
                 question_id="chart_type",
                 type="choice",
-                choice="line",
-                probabilities={"line": 0.8},
+                choice="hbar",
+                probabilities={"hbar": 0.8},
             ),
         }
         return DecisionResponse(
@@ -758,7 +758,7 @@ class TestAgentGraph:
             "apartments under 5M",
         )
         kinds = [b["type"] for b in turn.blocks]
-        assert kinds[0] == "text"  # fallback lead-in, not a crash
+        assert kinds[-1] == "text"  # fallback text BELOW the artifact
         assert "properties" in kinds
 
 
@@ -1080,7 +1080,25 @@ class _ChartDBRepo:
         ]
 
     async def summary(self, **kwargs):
-        return []
+        # The snapshot leaderboard: one row per (location, type).
+        return [
+            {
+                "location": {"governorate": "Cairo", "city": "New Cairo",
+                             "compound": "Palm Hills"},
+                "property_type": "all",
+                "stat_month": "2026-02",
+                "avg_price_per_m2": 50000,
+                "listing_count": 10,
+            },
+            {
+                "location": {"governorate": "Cairo", "city": "New Cairo",
+                             "compound": "Katameya Dunes"},
+                "property_type": "all",
+                "stat_month": "2026-02",
+                "avg_price_per_m2": 52000,
+                "listing_count": 12,
+            },
+        ]
 
     async def search(self, filters):
         return (
@@ -1149,8 +1167,8 @@ class TestChartPhase:
             chart_plans=[
                 {
                     "charts": [
-                        {"x": "month", "y": "avg_price_per_m2",
-                         "type": "line", "filters": {}},
+                        {"x": "compound", "y": "avg_price_per_m2",
+                         "type": "hbar", "filters": {}},
                         {"x": "property_type", "y": "count",
                          "type": "bar", "filters": {}},
                     ]
@@ -1167,7 +1185,8 @@ class TestChartPhase:
         )
         charts = [b for b in turn.blocks if b["type"] == "chart"]
         assert len(charts) == 2
-        assert charts[0]["config"]["type"] == "line"
+        assert charts[0]["config"]["type"] == "bar"
+        assert charts[0]["config"]["options"]["indexAxis"] == "y"
         assert charts[1]["config"]["type"] == "bar"
         assert charts[1]["config"]["data"]["labels"] == [
             "apartment", "villa",
@@ -1185,14 +1204,14 @@ class TestChartPhase:
             chart_plans=[
                 {
                     "charts": [
-                        {"x": "month", "y": "month",
+                        {"x": "compound", "y": "compound",
                          "type": "histogram", "filters": {}},
                     ]
                 }
             ],
             repairs=[
-                {"x": "month", "y": "avg_price_per_m2",
-                 "type": "line", "filters": {}},
+                {"x": "compound", "y": "avg_price_per_m2",
+                 "type": "hbar", "filters": {}},
             ],
         )
         graph = AgentGraph(
@@ -1215,7 +1234,7 @@ class TestChartPhase:
         # The client sees exactly one, valid chart — no error text.
         charts = [b for b in turn.blocks if b["type"] == "chart"]
         assert len(charts) == 1
-        assert charts[0]["config"]["type"] == "line"
+        assert charts[0]["config"]["type"] == "bar"
         assert not any(
             "error" in str(b.get("md", "")).lower()
             for b in turn.blocks if b["type"] == "text"
@@ -1231,15 +1250,15 @@ class TestChartPhase:
             chart_plans=[
                 {
                     "charts": [
-                        {"x": "month", "y": "month",
+                        {"x": "compound", "y": "compound",
                          "type": "histogram", "filters": {}},
                     ]
                 }
             ],
             repairs=[
-                {"x": "month", "y": "month", "type": "line",
+                {"x": "compound", "y": "compound", "type": "hbar",
                  "filters": {}},          # still invalid (y == x)
-                {"x": "month", "y": "month", "type": "line",
+                {"x": "compound", "y": "compound", "type": "hbar",
                  "filters": {}},          # still invalid
             ],
         )
@@ -1262,13 +1281,14 @@ class TestChartPhase:
         assert len(repair_calls) == 2
         charts = [b for b in turn.blocks if b["type"] == "chart"]
         assert len(charts) == 1  # the floor delivered a chart anyway
-        assert charts[0]["config"]["type"] == "line"
+        assert charts[0]["config"]["type"] == "bar"
 
     async def test_market_stats_turn_runs_the_canonical_chart(
         self, chart_db
     ):
-        """market_stats → one chart_gen leg with the default trend call
-        (no planning hop: the decision is deterministic)."""
+        """market_stats → one chart_gen leg with the default snapshot
+        leaderboard call (no planning hop: the decision is
+        deterministic)."""
         pool = FakePool()
         graph = AgentGraph(
             intent_router=IntentRouter(pool), guardrails=Guardrails(pool)
@@ -1281,11 +1301,12 @@ class TestChartPhase:
         )
         charts = [b for b in turn.blocks if b["type"] == "chart"]
         assert len(charts) == 1
-        assert charts[0]["config"]["type"] == "line"
+        assert charts[0]["config"]["type"] == "bar"
         # The session criteria rode as the filter base (locations
-        # resolved through the fake autocomplete).
+        # resolved through the fake autocomplete) — the leaderboard
+        # labels are the compounds of the fake summary rows.
         assert charts[0]["config"]["data"]["labels"] == [
-            "2026-01", "2026-02",
+            "Katameya Dunes", "Palm Hills",
         ]
         # No chart planning hop was spent on a deterministic leg.
         planning_calls = [
@@ -1331,7 +1352,7 @@ class TestReportFlow:
             responses=[
                 "# New Cairo market report\n\n## Market overview\n\n"
                 "Overview text long enough to pass the minimum.\n\n"
-                "## Price analysis\n\n{{chart:trend}}\n\n"
+                "## Price analysis\n\n{{chart:areas}}\n\n"
                 "## Takeaways\n\nTakeaway text, also long enough."
             ],
             questionnaire_columns=["location", "price_range"],
@@ -1363,7 +1384,7 @@ class TestReportFlow:
                 "# Market report\n\n## Market overview\n\n"
                 "Overview text long enough to pass the minimum length "
                 "check for a report.\n\n## Price analysis\n\n"
-                "{{chart:trend}}\n\n{{chart:bands}}\n\n## Takeaways\n\n"
+                "{{chart:areas}}\n\n{{chart:bands}}\n\n## Takeaways\n\n"
                 "Takeaway text, comfortably long enough."
             ],
             questionnaire_columns=["location", "price_range"],

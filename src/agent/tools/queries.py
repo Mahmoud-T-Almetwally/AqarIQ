@@ -11,7 +11,7 @@ contract (§5's guardrail posture).
 A spec is ``(x, y, filters)`` — the exact call shape the chart tool
 accepts (``{"x": ..., "y": ..., "type": ..., "filters": {...}}``):
 
-* ``x`` — a *dimension* column (``month``, ``city``, ``compound``,
+* ``x`` — a *dimension* column (``city``, ``compound``,
   ``governorate``, ``property_type``, ``price_band``,
   ``delivery_year``) or the numeric ``size_m2``;
 * ``y`` — a *measure* column (``avg_price_per_m2``, ``count``,
@@ -25,18 +25,21 @@ no separate metric vocabulary to misuse):
 ======================================= =====================================
 (x, y)                                  Source
 ======================================= =====================================
-``month × avg_price_per_m2``            the precomputed ``market_stats``
-                                        series (stats-first; never ad-hoc
-                                        ``GROUP BY``)
-``city|compound|governorate|             the stats leaderboard (latest
-property_type × avg_price_per_m2``      month per slice, listing-count
-                                        weighted)
+``city|compound|governorate|             the stats leaderboard (the
+property_type × avg_price_per_m2``      single snapshot month per slice,
+                                        listing-count weighted)
 ``city|compound|governorate|            the read API's cached facet
 property_type|price_band|delivery_year| counts
 finishing × count``
 ``size_m2 × price_egp``                 one bounded search page (scatter
                                         points)
 ======================================= =====================================
+
+There is **no time axis**: the database holds a single stats snapshot
+(one ``stat_month``), so ``month × avg_price_per_m2`` is not a valid
+pair — a one-point series is not a chart. ``stats_series`` stays
+available for a future multi-snapshot database, but nothing routes to
+it while the snapshot is singular.
 
 Datasets are the same shapes the chart builders consume
 (``timeseries`` / ``categorical`` / ``scatter``), carrying a compact
@@ -62,8 +65,10 @@ TOOL_NAME = "queries"
 # ---------------------------------------------------------------------------
 
 #: Dimension columns (valid ``x`` values that are not numeric points).
+#: ``month`` is absent by design: the database holds a single stats
+#: snapshot, so there is no time axis to chart (see VALID_PAIRS).
 DIMENSIONS: tuple[str, ...] = (
-    "month", "city", "compound", "governorate", "property_type",
+    "city", "compound", "governorate", "property_type",
     "price_band", "delivery_year", "finishing",
 )
 
@@ -78,13 +83,20 @@ ALL_COLUMNS: tuple[str, ...] = DIMENSIONS + MEASURES + NUMERIC_COLUMNS
 
 # The (x, y) → data-source table. This *is* the query: the pair names
 # the aggregation the engine runs; nothing else is expressible.
+#
+# NOTE: there is NO (month, avg_price_per_m2) entry. The database holds
+# a single stats snapshot (one stat_month) — a "price per m² over
+# time" series is one point, which is not a chart. Time-trend requests
+# are redirected by the parser to the snapshot leaderboard (see
+# parse_chart_call's error message), and prompts.py derives its pair
+# table from here, so the model is never taught a pair that will be
+# rejected.
 _SOURCE_SERIES = "stats_series"
 _SOURCE_SUMMARY = "stats_summary"
 _SOURCE_FACETS = "facets"
 _SOURCE_SCATTER = "scatter"
 
 VALID_PAIRS: dict[tuple[str, str], str] = {
-    ("month", "avg_price_per_m2"): _SOURCE_SERIES,
     ("city", "avg_price_per_m2"): _SOURCE_SUMMARY,
     ("compound", "avg_price_per_m2"): _SOURCE_SUMMARY,
     ("governorate", "avg_price_per_m2"): _SOURCE_SUMMARY,
@@ -130,17 +142,17 @@ def source_for(x: str, y: str) -> str | None:
 
 def default_measure_for(x: str) -> str | None:
     """The natural measure for a dimension (the repair floor)."""
-    if x == "month":
-        return "avg_price_per_m2"
     if x == "size_m2":
         return "price_egp"
+    if x in ("city", "compound", "governorate", "property_type"):
+        return "avg_price_per_m2"
     return "count"
 
 
 def default_dimension_for(y: str) -> str:
     """The natural dimension for a measure (the repair floor)."""
     if y == "avg_price_per_m2":
-        return "month"
+        return "compound"
     if y == "price_egp":
         return "size_m2"
     return "property_type"
@@ -183,9 +195,9 @@ async def run_query(
     dropped the price ceiling on the floor, and nothing recorded the
     filter the user stated).
     """
-    x = str(spec.get("x") or "month")
+    x = str(spec.get("x") or "compound")
     y = str(spec.get("y") or "avg_price_per_m2")
-    source = source_for(x, y) or _SOURCE_SERIES
+    source = source_for(x, y) or _SOURCE_SUMMARY
     if context.session_factory is None:
         return _empty(x, y, "no_database")
 

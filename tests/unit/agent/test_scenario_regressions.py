@@ -125,7 +125,7 @@ class TestPromptContractSync:
 class TestXEqualsYErrorIsSelfSufficient:
     def test_the_error_names_the_default_measure_for_x(self):
         parsed = parse_chart_call(
-            {"x": "month", "y": "month", "type": "histogram",
+            {"x": "compound", "y": "compound", "type": "histogram",
              "filters": {"budget": "5M"}}
         )
         assert not parsed.ok
@@ -215,7 +215,10 @@ class _RecordingPropsRepo:
 
     async def facets(self, filters):
         self._record(filters)
-        return {"property_type": [("apartment", 28)]}
+        return {
+            "property_type": [("apartment", 28)],
+            "finishing": [("finished", 14)],
+        }
 
     async def price_stats(self, filters):
         self._record(filters)
@@ -291,7 +294,7 @@ class TestStatsSliceFilterAcknowledgment:
             _context(_RecordingSessionFactory()),
             AgentState(session_id="s"),
             {
-                "x": "month",
+                "x": "city",
                 "y": "avg_price_per_m2",
                 "filters": PropertySearchFilters(
                     price_max=5_000_000,
@@ -383,7 +386,7 @@ class _ScenarioOnePool:
                 return LLMResponse(
                     content=json.dumps({
                         "charts": [
-                            {"x": "month", "y": "month",
+                            {"x": "compound", "y": "compound",
                              "type": "histogram",
                              "filters": {"budget": "5M"}},
                         ]
@@ -397,8 +400,8 @@ class _ScenarioOnePool:
                 # stop the loop, the floor must still deliver.
                 return LLMResponse(
                     content=json.dumps(
-                        {"x": "month", "y": "count", "type": "bar",
-                         "filters": {}}
+                        {"x": "finishing", "y": "avg_price_per_m2",
+                         "type": "bar", "filters": {}}
                     ),
                     model="gemini-3.5-flash-lite",
                     provider="gemini",
@@ -457,7 +460,7 @@ class TestGraphRepairRoundScenario:
         from src.agent.prompts import build_chart_repair_messages
 
         invalid = {
-            "x": "month", "y": "month", "type": "histogram",
+            "x": "compound", "y": "compound", "type": "histogram",
             "filters": {"budget": "5M"},
         }
         parsed = parse_chart_call(invalid)
@@ -470,7 +473,7 @@ class TestGraphRepairRoundScenario:
         # …and the user message carries the invalid call verbatim plus
         # the errors the loop feeds back…
         user_content = messages[1]["content"]
-        assert '"month"' in user_content
+        assert '"compound"' in user_content
         assert "histogram" in user_content
         # …and the x == y error states its own fix.
         assert "avg_price_per_m2" in next(
@@ -501,9 +504,9 @@ class TestGraphRepairRoundScenario:
         )
         charts = [b for b in turn.blocks if b["type"] == "chart"]
         assert len(charts) == 1
-        # The floor salvaged the trend pair; the kept type must fit a
-        # time series (the model's bar fits, so it stays).
-        assert charts[0]["config"]["type"] in ("line", "area", "bar", "hbar")
+        # The floor salvaged the pair; the kept type must fit the
+        # leaderboard source (the model's bar fits, so it stays).
+        assert charts[0]["config"]["type"] in ("bar", "hbar", "line", "area")
         assert not any(
             "snag" in str(b.get("md", "")).lower()
             for b in turn.blocks if b["type"] == "text"

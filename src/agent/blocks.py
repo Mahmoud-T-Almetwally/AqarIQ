@@ -94,10 +94,15 @@ class SurveyQuestion(BaseModel):
 
     ``kind`` selects the frontend widget; ``key`` is the criteria slot
     the answer fills; options/step/min/max are widget parameters.
+    ``kind="multi"`` is the multi-select question: several options may
+    be picked at once and the answer arrives as a list (e.g. narrowing
+    the search to locations X, Y and Z). ``kind="text"`` is the
+    free-form notes field the questionnaire always ends with — the
+    course-correction channel.
     """
 
     key: str
-    kind: str = Field(description="slider | select | boolean")
+    kind: str = Field(description="slider | select | multi | boolean | text")
     label: str
     options: list[str] = Field(default_factory=list)
     min_value: int | None = None
@@ -107,6 +112,10 @@ class SurveyQuestion(BaseModel):
         default=None, description="Display unit (EGP, m², …)."
     )
     optional: bool = False
+    # Free-text questions (kind="text"): the input's placeholder /
+    # pre-fill — the session's standing notes, so the field reminds the
+    # user what they already said.
+    placeholder: str | None = Field(default=None, max_length=200)
 
 
 class SurveyBlock(BaseModel):
@@ -117,6 +126,28 @@ class SurveyBlock(BaseModel):
     id: str = Field(description="Survey id; the resume call echoes it.")
     prompt: str
     questions: list[SurveyQuestion] = Field(min_length=1, max_length=6)
+
+
+class CompletedSurveyBlock(BaseModel):
+    """The record of an answered survey (Addition 3).
+
+    Answers go straight to the model — never displayed as a chat user
+    message. Instead this compact block lands in the chat stack on the
+    *user* message row: a "completed survey" chip the user can click
+    to expand the choices they made; the chat continues below it.
+    """
+
+    type: str = "completed_survey"
+    survey_id: str = Field(description="The answered survey's id.")
+    kind: str = Field(
+        default="criteria",
+        description="criteria | report — which state machine answered.",
+    )
+    prompt: str = Field(
+        default="", description="The survey's prompt line (header copy)."
+    )
+    # {question key → answer value} — the raw, as-answered payload.
+    answers: dict[str, Any] = Field(default_factory=dict)
 
 
 class ReportBlock(BaseModel):
@@ -154,6 +185,7 @@ class ChatEnvelope(BaseModel):
         | PropertiesBlock
         | ChartBlock
         | SurveyBlock
+        | CompletedSurveyBlock
         | ReportBlock
     ] = Field(default_factory=list)
     usage: UsageBlock = Field(default_factory=UsageBlock)
@@ -199,6 +231,7 @@ def sse_frame(event: str, data: Any) -> str:
 __all__ = [
     "ChatEnvelope",
     "ChartBlock",
+    "CompletedSurveyBlock",
     "ENVELOPE_VERSION",
     "EVENT_BLOCK",
     "EVENT_DONE",

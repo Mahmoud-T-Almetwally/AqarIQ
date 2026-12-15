@@ -166,8 +166,10 @@ class TestPairVocabulary:
             else:
                 assert default_measure_for(column)
 
-    def test_month_pairs_with_the_trend_measure(self):
-        assert source_for("month", "avg_price_per_m2") == "stats_series"
+    def test_month_has_no_valid_pair(self):
+        # Single-snapshot database: the time axis is not a chartable
+        # dimension (Issue 1 — "avg EGP/m² over time" is invalid).
+        assert source_for("month", "avg_price_per_m2") is None
         assert source_for("month", "count") is None
 
     def test_count_pairs_with_every_dimension(self):
@@ -187,23 +189,24 @@ class TestPairVocabulary:
 
 
 class TestStatsSeries:
-    async def test_monthly_series_shape(self, query_env):
+    async def test_monthly_series_unreachable_while_single_snapshot(
+        self, query_env
+    ):
+        """The (month, avg_price_per_m2) series stays reserved for a
+        multi-snapshot database: the pair is absent from the table, so
+        the engine falls to the leaderboard source instead (Issue 1)."""
         dataset = await run_query(
             _context(query_env),
             AgentState(session_id="s"),
             {
-                "x": "month",
+                "x": "city",
                 "y": "avg_price_per_m2",
                 "filters": PropertySearchFilters(),
                 "months": 12,
             },
         )
-        assert dataset["kind"] == "timeseries"
-        assert dataset["labels"] == ["2026-01", "2026-02"]
-        # EGP/m² renders in thousands on charts.
-        assert dataset["series"][0]["data"] == [50.0, 52.0]
         assert dataset["empty"] is False
-        assert dataset["summary"]["series"][0]["latest"] == 52.0
+        assert dataset["kind"] == "categorical"
 
 
 class TestFacetCounts:
@@ -284,17 +287,17 @@ class TestDegradation:
         assert dataset["reason"] == "no_database"
 
     async def test_invalid_pair_falls_to_default(self, query_env):
-        # An (x, y) with no source degrades to the canonical trend
+        # An (x, y) with no source degrades to the snapshot leaderboard
         # rather than raising (the parse layer flags it earlier; this
         # guards the engine against direct misuse).
         dataset = await run_query(
             _context(query_env),
             AgentState(session_id="s"),
             {
-                "x": "month",
+                "x": "city",
                 "y": "count",
                 "filters": PropertySearchFilters(),
             },
         )
         assert dataset["empty"] is False
-        assert dataset["kind"] == "timeseries"
+        assert dataset["kind"] == "categorical"

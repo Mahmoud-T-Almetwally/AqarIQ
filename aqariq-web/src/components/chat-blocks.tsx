@@ -12,6 +12,7 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import type {
+  CompletedSurveyBlock,
   PropertiesBlock,
   ReportBlock,
   SurveyBlock,
@@ -25,9 +26,16 @@ import {
   queryObjectToSearch,
   vocabLabel,
 } from "../lib/format";
-import { IconChevronDown, IconChevronUp, IconDownload, IconFileText, IconLayers } from "./icons";
+import {
+  IconCheck,
+  IconChevronDown,
+  IconChevronUp,
+  IconDownload,
+  IconFileText,
+  IconLayers,
+} from "./icons";
 import { Markdown } from "./Markdown";
-import { reportDownloadUrl } from "../api/client";
+import { downloadReport } from "../api/client";
 
 // ---------------------------------------------------------------------------
 // Properties carousel (vertical)
@@ -157,7 +165,7 @@ export function SurveyForm({
   const submittingLabel = isReport ? "Writing report…" : "Searching…";
 
   const answered = block.questions.filter((q) => {
-    if (q.optional) return true;
+    if (q.optional) return true; // notes/optional questions never block
     const v = answers[q.key];
     return v !== undefined && v !== "" && !(Array.isArray(v) && v.length === 0);
   }).length;
@@ -257,6 +265,63 @@ function QuestionInput({
           </div>
         </div>
       );
+    case "multi":
+      // Several options may be picked at once (e.g. narrowing the
+      // search to locations X, Y and Z) — the answer is the picked
+      // list.
+      {
+        const picked = Array.isArray(value) ? (value as string[]) : [];
+        const toggle = (opt: string) => {
+          const next = picked.includes(opt)
+            ? picked.filter((v) => v !== opt)
+            : [...picked, opt];
+          onChange(next.length > 0 ? next : undefined);
+        };
+        return (
+          <div>
+            <div className="mb-1 flex items-baseline justify-between">
+              <label className="label">{q.label}</label>
+              <span className="text-[11px] text-faint tabular-nums">
+                {picked.length} picked
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-1.5">
+              {q.options.map((opt) => {
+                const selected = picked.includes(opt);
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    className={`chip cursor-pointer ${selected ? "chip-active" : "hover:border-line-strong"}`}
+                    onClick={() => toggle(opt)}
+                    aria-pressed={selected}
+                  >
+                    {vocabLabel(opt)}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        );
+      }
+    case "text":
+      // The notes question: free-form course-correction guidance.
+      return (
+        <div>
+          <label className="label">{q.label}</label>
+          <textarea
+            className="input min-h-16 resize-y"
+            rows={2}
+            maxLength={500}
+            placeholder={q.placeholder ?? ""}
+            value={typeof value === "string" ? value : ""}
+            onChange={(e) =>
+              onChange(e.target.value.trim() ? e.target.value : undefined)
+            }
+            aria-label={q.label}
+          />
+        </div>
+      );
     case "boolean":
       return (
         <div>
@@ -283,12 +348,102 @@ function QuestionInput({
 }
 
 // ---------------------------------------------------------------------------
+// Completed survey (Addition 3): the clickable record of answered choices
+// ---------------------------------------------------------------------------
+
+/** The answer record — a compact chip the user can click to expand. */
+export function CompletedSurveyWidget({
+  block,
+}: {
+  block: CompletedSurveyBlock;
+}) {
+  const [open, setOpen] = useState(false);
+  const isReport = block.kind === "report" || block.survey_id.startsWith("rq_");
+  const header = isReport
+    ? "Completed questionnaire"
+    : "Completed survey";
+  const entries = Object.entries(block.answers);
+  const sub = isReport ? "Report answers applied" : "Answers applied";
+
+  return (
+    <div className="card overflow-hidden">
+      <button
+        type="button"
+        className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left transition-colors hover:bg-surface-2"
+        onClick={() => setOpen((o) => !o)}
+        aria-expanded={open}
+      >
+        <span className="flex items-center gap-1.5 text-sm font-medium">
+          <IconCheck size={13} className="text-emerald-500" />
+          {header}
+          <span className="text-xs font-normal text-faint">
+            · {entries.length} answer{entries.length === 1 ? "" : "s"}
+          </span>
+        </span>
+        <span className="flex items-center gap-1.5 text-[11px] text-faint">
+          {sub}
+          {open ? <IconChevronUp size={12} /> : <IconChevronDown size={12} />}
+        </span>
+      </button>
+      {open && (
+        <div className="border-t border-line bg-surface-2/50 px-4 py-3">
+          {block.prompt && (
+            <p className="mb-2 text-xs text-faint">{block.prompt}</p>
+          )}
+          <dl className="space-y-1.5">
+            {entries.map(([key, value]) => (
+              <div key={key} className="flex items-baseline justify-between gap-3 text-xs">
+                <dt className="text-muted">{vocabLabel(key)}</dt>
+                <dd className="text-right font-medium text-ink">
+                  {formatAnswer(value)}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function formatAnswer(value: unknown): string {
+  if (Array.isArray(value)) {
+    return value.length > 0 ? value.map((v) => vocabLabel(String(v))).join(", ") : "—";
+  }
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (typeof value === "number") return formatMoneyShort(String(value));
+  if (value === null || value === undefined || value === "") return "—";
+  const text = String(value);
+  // Notes answers can be long sentences; money-like numbers stay short.
+  return text.length > 120 ? `${text.slice(0, 117)}…` : text;
+}
+
+// ---------------------------------------------------------------------------
 // Report widget
 // ---------------------------------------------------------------------------
 
 export function ReportWidget({ block }: { block: ReportBlock }) {
   const [open, setOpen] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState(false);
   const hasDownload = Boolean(block.report_id);
+
+  const onDownload = async () => {
+    if (!block.report_id || downloading) return;
+    setDownloading(true);
+    setDownloadError(null);
+    try {
+      await downloadReport(block.report_id);
+    } catch (err) {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : "The download failed — try again.";
+      setDownloadError(msg);
+    } finally {
+      setDownloading(false);
+    }
+  };
 
   return (
     <div className="card overflow-hidden">
@@ -299,13 +454,15 @@ export function ReportWidget({ block }: { block: ReportBlock }) {
         </h3>
         <div className="flex items-center gap-2">
           {hasDownload && (
-            <a
-              href={reportDownloadUrl(block.report_id!, "md")}
+            <button
+              type="button"
               className="btn-soft text-xs"
-              download
+              onClick={() => void onDownload()}
+              disabled={downloading}
             >
-              <IconDownload size={13} /> Download .md
-            </a>
+              <IconDownload size={13} />
+              {downloading ? "Downloading…" : "Download .md"}
+            </button>
           )}
           <button
             type="button"
@@ -318,6 +475,12 @@ export function ReportWidget({ block }: { block: ReportBlock }) {
           </button>
         </div>
       </div>
+
+      {downloadError && (
+        <p className="border-b border-line bg-red-500/10 px-4 py-2 text-xs text-red-500">
+          {downloadError}
+        </p>
+      )}
 
       <div className={`${open ? "" : "max-h-40 overflow-hidden"}`}>
         <div className={`p-4 ${open ? "" : "relative"}`}>

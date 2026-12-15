@@ -241,7 +241,7 @@ def chat_app():
             settings=settings,
             identity=_identity(),
             limiter=ChatRateLimiter(settings, redis=redis),
-            session_factory=FakeSessionFactory(repo),  # type: ignore[arg-type]
+            session_factory=semantic_factory,  # type: ignore[arg-type]
             pool=None,
             query_embedder=None,
             redis=redis,
@@ -255,6 +255,7 @@ def chat_app():
     # swap the class for a lambda returning the fake store.
     import src.api.chat as chat_module
     import src.agent.tools.db_search as db_search_module
+    import src.agent.tools.semantic_search as semantic_module
 
     class _FakeSearchRepo:
         """Deterministic search results for the tool layer."""
@@ -293,11 +294,35 @@ def chat_app():
     original_search_cls = db_search_module.PropertiesRepository
     chat_module.ChatRepository = lambda session: repo
     db_search_module.PropertiesRepository = _FakeSearchRepo
+
+    # Image attachments now force the semantic tool (Issue 4), so the
+    # session factory must also serve its two indexed reads: the FTS
+    # candidates select and the fused top-ids card fetch.
+    class _SemanticSession(FakeSessionFactory):
+        async def execute(self, stmt: Any) -> "_SemanticResult":
+            return _SemanticResult([])
+
+    class _SemanticResult:
+        def __init__(self, rows: list) -> None:
+            self._rows = rows
+
+        def all(self) -> list:
+            return self._rows
+
+    semantic_factory = _SemanticSession(repo)
+
+    original_candidates = semantic_module.build_semantic_candidates_select
+    original_vector = semantic_module.build_semantic_vector_select
+    semantic_module.build_semantic_candidates_select = lambda *a, **k: None
+    semantic_module.build_semantic_vector_select = lambda *a, **k: None
     yield {
         "app": app, "repo": repo, "storage": storage, "settings": settings,
+        "semantic_factory": semantic_factory,
     }
     chat_module.ChatRepository = original_repo_cls
     db_search_module.PropertiesRepository = original_search_cls
+    semantic_module.build_semantic_candidates_select = original_candidates
+    semantic_module.build_semantic_vector_select = original_vector
 
 
 @pytest.fixture
@@ -756,6 +781,29 @@ class TestSurveyResume:
         info = await client.get(f"{API}/sessions/{session_id}")
         assert info.json()["phase"] == "complete"
         assert info.json()["criteria"].get("budget_max_egp") == 5000000
+
+        # Addition 3: the answers are not a chat user message — the
+        # envelope leads with the completed-survey record, and the
+        # stored user row carries the block (the history reload replays
+        # the clickable record, never a raw answers dump).
+        completed = envelope["blocks"][0]
+        assert completed["type"] == "completed_survey"
+        assert completed["survey_id"] == "sq_1"
+        assert completed["kind"] == "criteria"
+        assert completed["answers"] == {"budget_max_egp": 5000000}
+        repo: FakeChatRepository = chat_app["repo"]
+        user_rows = [
+            m for m in repo.messages
+            if m["session_id"] == session_id and m["role"] == "user"
+        ]
+        assert user_rows[-1]["blocks"] == [completed]
+        history = await client.get(
+            f"{API}/sessions/{session_id}/messages"
+        )
+        history_user = [
+            m for m in history.json()["messages"] if m["role"] == "user"
+        ]
+        assert history_user[-1]["blocks"] == [completed]
 
     async def test_survey_resume_via_message_payload_runs_search(self, client):
         """The free-text resume path (survey_answers on a normal message)

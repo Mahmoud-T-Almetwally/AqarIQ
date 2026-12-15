@@ -5,14 +5,14 @@ table): the frontend's Chart.js renders interactive Arabic charts
 natively. The agent calls this tool with one JSON object per chart —
 the tool-call contract of the rewrite:
 
-.. code-block:: json
+    .. code-block:: json
 
-    {
-      "x": "month",                  // dimension or size_m2
-      "y": "avg_price_per_m2",       // measure; cannot equal x
-      "type": "line",                // from the type registry
-      "filters": {"budget": "5M"}    // the browsing/market-stats set
-    }
+        {
+          "x": "compound",            // dimension or size_m2
+          "y": "avg_price_per_m2",     // measure; cannot equal x
+          "type": "hbar",              // from the type registry
+          "filters": {"budget": "5M"}  // the browsing/market-stats set
+        }
 
 The tool performs its **query intrinsically** (there is no separate
 data-query tool anymore): the (x, y) pair names the aggregation and
@@ -90,10 +90,10 @@ _PER_M2_AXIS_LABEL = "EGP/m² (thousands)"
 _PER_M2_DIVISOR = 1000
 
 # Column aliases the fuzzy resolver knows (beyond exact/plural forms).
+# NOTE: no "month" aliases — the database holds a single stats
+# snapshot, so a time axis is not a valid x (see queries.VALID_PAIRS).
 _COLUMN_ALIASES: dict[str, str] = {
     # dimensions
-    "month": "month", "months": "month", "time": "month",
-    "date": "month", "period": "month", "timeline": "month",
     "city": "city", "cities": "city", "city_name": "city",
     "compound": "compound", "compounds": "compound",
     "compound_name": "compound",
@@ -182,7 +182,7 @@ class ChartCallParseResult:
         Every substitution is recorded on ``corrections`` (the caller
         surfaces the fixes in telemetry, never to the client)."""
         x, y = _salvage_pair(self.spec)
-        source = source_for(x, y) or "stats_series"
+        source = source_for(x, y) or "stats_summary"
         chart_type = self.spec.chart_type
         if chart_type not in CHART_TYPES or not _type_fits(chart_type, source):
             fixed = default_type_for_source(source)
@@ -235,12 +235,28 @@ def resolve_column(name: Any) -> str | None:
     return None
 
 
+def _is_time_axis_mention(raw: Any) -> bool:
+    """Whether an unresolvable x names the (removed) time axis — the
+    single-snapshot database has no month/time dimension, so those
+    mentions get the redirecting error message instead of the generic
+    unknown-column one."""
+    if not isinstance(raw, str):
+        return False
+    token = raw.strip().lower().replace("-", "_").replace(" ", "_")
+    return token in (
+        "month", "months", "time", "date", "period", "timeline",
+        "quarter", "quarters", "year_month", "stat_month",
+    )
+
+
 def default_type_for_source(source: str) -> str:
     """The natural chart type for a data source (the shape's default)."""
     if source == "stats_series":
         return "line"
     if source == "scatter":
         return "scatter"
+    if source == "stats_summary":
+        return "hbar"
     return "bar"
 
 
@@ -282,7 +298,13 @@ def parse_chart_call(
     x = resolve_column(raw_x)
     y = resolve_column(raw_y)
     if x is None:
-        if raw_x is not None:
+        if _is_time_axis_mention(raw_x):
+            errors.append(
+                "there is no time axis to chart (the database holds a "
+                "single stats snapshot); use a snapshot dimension "
+                "instead — e.g. x=compound, y=avg_price_per_m2"
+            )
+        elif raw_x is not None:
             errors.append(
                 f"unknown x column {raw_x!r}; valid: "
                 f"{', '.join(DIMENSIONS + ('size_m2',))}"
@@ -320,10 +342,20 @@ def parse_chart_call(
 
     # the pair must name a real query
     if x is not None and y is not None and (x, y) not in VALID_PAIRS:
-        errors.append(
-            f"the (x={x!r}, y={y!r}) pair has no data source; valid pairs: "
-            + ", ".join(f"({a}, {b})" for a, b in VALID_PAIRS)
-        )
+        if x == "month":
+            # The single-snapshot database has no time axis: redirect the
+            # classic trend call to the snapshot leaderboard so the error
+            # itself teaches the fix (a month axis has no valid pair).
+            errors.append(
+                "there is no time axis to chart (the database holds a "
+                "single stats snapshot); use a snapshot dimension "
+                "instead — e.g. (compound, avg_price_per_m2)"
+            )
+        else:
+            errors.append(
+                f"the (x={x!r}, y={y!r}) pair has no data source; valid pairs: "
+                + ", ".join(f"({a}, {b})" for a, b in VALID_PAIRS)
+            )
         y = None  # the floor picks the default measure for x
 
     # -- type ---------------------------------------------------------------
@@ -359,11 +391,15 @@ def parse_chart_call(
     # The spec always exists — defaults stand in for whatever failed —
     # so best_effort() has the salvageable parts. Callers gate on
     # ``.ok`` (no errors) before executing.
-    x_floor = x if x is not None else "month"
+    x_floor = x if x is not None else "compound"
+    if x_floor == "month":
+        # A time axis has no valid pair (single-snapshot database) —
+        # the floor lands on the snapshot leaderboard.
+        x_floor = "compound"
     y_floor = y
     if y_floor is None or (x_floor, y_floor) not in VALID_PAIRS:
         y_floor = default_measure_for(x_floor) or "avg_price_per_m2"
-    source = source_for(x_floor, y_floor) or "stats_series"
+    source = source_for(x_floor, y_floor) or "stats_summary"
     if chart_type is None:
         chart_type = default_type_for_source(source)
     return ChartCallParseResult(
@@ -381,18 +417,19 @@ def parse_chart_call(
 
 
 def _default_spec() -> ChartCallSpec:
-    """The canonical trend — the floor every unparseable call falls to."""
+    """The canonical snapshot leaderboard — the floor every unparseable
+    call falls to (a time axis is not available: single snapshot)."""
     return ChartCallSpec(
-        x="month",
+        x="compound",
         y="avg_price_per_m2",
-        chart_type="line",
+        chart_type="hbar",
         filters=PropertySearchFilters(),
     )
 
 
 def _salvage_pair(spec: ChartCallSpec) -> tuple[str, str]:
     """Pick the (x, y) the best-effort floor falls back to."""
-    x = spec.x if spec.x in DIMENSIONS + ("size_m2",) else "month"
+    x = spec.x if spec.x in DIMENSIONS + ("size_m2",) else "compound"
     y = spec.y
     if (x, y) not in VALID_PAIRS or x == y:
         y = default_measure_for(x) or "avg_price_per_m2"
@@ -772,7 +809,6 @@ async def chart_gen(
 def _axis_label(column: str) -> str | None:
     """Human axis label for a column (Chart.js axis titles)."""
     labels = {
-        "month": "Month",
         "avg_price_per_m2": _PER_M2_AXIS_LABEL,
         "count": "Properties",
         "price_egp": "Price (M EGP)",

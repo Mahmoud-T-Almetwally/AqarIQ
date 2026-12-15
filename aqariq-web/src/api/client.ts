@@ -251,6 +251,45 @@ export function reportDownloadUrl(reportId: number | string, format: "md" | "jso
   return `${V1}/chat/reports/${reportId}/download?format=${format}`;
 }
 
+/**
+ * Download a generated report as a file (Issue 3: the bare-<a> 404).
+ *
+ * Report ownership is checked against the caller's identity, which the
+ * backend derives from the `X-Device-ID` header — a plain <a href> or
+ * window.open() navigation sends no headers, so the owner check saw a
+ * different (hashed) user and answered 404 "Report not found". This
+ * fetch carries the header, turns the body into a Blob and triggers
+ * the browser's download with the same filename the endpoint sets in
+ * Content-Disposition.
+ */
+export async function downloadReport(reportId: number | string): Promise<void> {
+  const res = await fetch(reportDownloadUrl(reportId, "md"), {
+    headers: { "X-Device-ID": getDeviceId() },
+  });
+  if (!res.ok) {
+    let envelope: ApiErrorEnvelope | null = null;
+    try {
+      envelope = (await res.json()) as ApiErrorEnvelope;
+    } catch {
+      envelope = null;
+    }
+    throw new ApiError(res.status, envelope);
+  }
+  // Prefer the endpoint's filename; fall back to a readable default.
+  const disposition = res.headers.get("content-disposition") ?? "";
+  const match = /filename="?([^";]+)"?/i.exec(disposition);
+  const filename = match?.[1] ?? `aqariq-report-${reportId}.md`;
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 5_000);
+}
+
 export async function uploadAttachment(file: File): Promise<{
   ticket: string;
   key: string;

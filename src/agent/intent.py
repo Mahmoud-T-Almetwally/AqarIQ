@@ -340,25 +340,30 @@ def _sanitize_model_criteria(raw: Any) -> dict[str, Any]:
                 continue
             if 1990 <= year <= 2100:
                 clean[key] = year
-        elif key == "property_types":
-            types = [
-                t for t in (value if isinstance(value, list) else [value])
-                if isinstance(t, str) and t in PROPERTY_TYPES
-            ]
-            if types:
-                clean[key] = types
-        elif key in ("payment_scheme", "finishing"):
+        elif key in ("property_types", "compounds", "cities", "governorates",
+                     "payment_scheme", "finishing"):
             allowed = (
-                ("cash", "installments", "cash_or_installments")
-                if key == "payment_scheme"
-                else FINISHINGS
+                PROPERTY_TYPES if key == "property_types"
+                else (
+                    ("cash", "installments", "cash_or_installments")
+                    if key == "payment_scheme"
+                    else FINISHINGS
+                )
+                if key in ("property_types", "payment_scheme", "finishing")
+                else None  # location words: any non-empty string is valid
             )
-            schemes = [
-                s for s in (value if isinstance(value, list) else [value])
-                if isinstance(s, str) and s in allowed
+            items = value if isinstance(value, list) else [value]
+            values = [
+                v for v in items
+                if isinstance(v, str) and v.strip()
+                and (allowed is None or v in allowed)
             ]
-            if schemes:
-                clean[key] = schemes
+            if values:
+                # Lists stay lists — a bare string answer ("compounds":
+                # "North Investors") must not land in a list[str] slot as
+                # a str (the serializer warning + the later iter-by-
+                # character filter that matched nothing).
+                clean[key] = values[:5]
         elif key == "resale":
             if isinstance(value, bool):
                 clean[key] = value
@@ -400,10 +405,27 @@ class IntentRouter:
         session_id: str | None = None,
         user_id: str | None = None,
         pending_survey: bool = False,
+        image_attachments: int = 0,
     ) -> IntentResult:
         """Classify one message. Never raises for model trouble — the
         heuristic router answers instead (logged), so one bad decision
-        minute never breaks the chat entrance."""
+        minute never breaks the chat entrance.
+
+        ``image_attachments`` counts the message's attached image files:
+        a photo makes the turn a visual query, and the router *forces*
+        semantic_search (the only tool that embeds the image) — the
+        decision model is told about the images, but the routing does
+        not depend on it choosing correctly (the observed bug: a
+        photo-plus-"find me this" turn routed to keyword search and the
+        RAG path never ran).
+        """
+        if image_attachments > 0:
+            result = await self._classify_image_turn(
+                message, criteria, image_attachments,
+                session_id=session_id, user_id=user_id,
+            )
+            if result is not None:
+                return result
         if self._pool is None:
             return classify_heuristic(message, criteria)
 
@@ -413,6 +435,7 @@ class IntentRouter:
                     message,
                     str(criteria.model_dump(exclude_defaults=True)),
                     pending_survey=pending_survey,
+                    image_attachments=image_attachments,
                 ),
                 build_intent_questions(),
                 task="intent_routing",
@@ -429,6 +452,65 @@ class IntentRouter:
 
         return await self._from_decision(
             response, message, criteria
+        )
+
+    async def _classify_image_turn(
+        self,
+        message: str,
+        criteria: Criteria,
+        image_count: int,
+        *,
+        session_id: str | None = None,
+        user_id: str | None = None,
+    ) -> IntentResult | None:
+        """The forced routing for a photo turn — semantic search.
+
+        The decision model still sees the state (its missing-criteria /
+        ambiguity answers ride along), but a photo can only be served by
+        the semantic tool: the override wins regardless of the model's
+        choice, and ``missing_criteria`` is forced off (the image *is*
+        the query — a survey in front of it would strand the photo).
+        Returns ``None`` when the decision call itself fails, so the
+        ordinary fallback path takes over.
+        """
+        slots = extract_criteria_heuristic(message)
+        updates: dict[str, Any] = dict(slots)
+        if self._pool is not None:
+            try:
+                response = await self._pool.decide(
+                    build_intent_state(
+                        message,
+                        str(criteria.model_dump(exclude_defaults=True)),
+                        image_attachments=image_count,
+                    ),
+                    build_intent_questions(),
+                    task="intent_routing",
+                    session_id=session_id,
+                    user_id=user_id,
+                )
+                intent = response.choice_of("intent")
+                # The model's criteria extraction still runs on the
+                # words around the photo (budget/area mentions matter).
+                if intent in _SLOT_EXTRACTION_INTENTS:
+                    model_updates = await self._model_criteria(
+                        message, criteria
+                    )
+                    updates = _merge_criteria(slots, model_updates)
+            except LLMError as error:
+                logger.warning(
+                    "jev.image_turn_decision_unavailable",
+                    error_code=error.code,
+                )
+                return None
+        # missing_criteria stays off on a photo turn: the image IS the
+        # query — a survey in front of it would strand the photo (the
+        # words around the photo, if any, are bonuses the semantic tool
+        # folds into the same embedding call).
+        return IntentResult(
+            intent="semantic_search",
+            criteria_updates=updates,
+            missing_criteria=False,
+            source="decision" if self._pool is not None else "heuristic",
         )
 
     # ------------------------------------------------------------------
