@@ -4,11 +4,15 @@
  * Chat text blocks and report blocks arrive as markdown. Rather than
  * pulling a full parser (react-markdown + plugins ≈ heavy for the
  * demo's needs), this covers the subset the backend's prompts emit:
- * headings, bold/italic/code, links, lists, blockquotes, tables, hr.
- * Everything is escaped first — no raw HTML ever renders.
+ * headings, bold/italic/code, links, lists, blockquotes, tables, hr,
+ * and the report tool's ```chart fences (Chart.js JSON payloads →
+ * native charts). Everything is escaped first — no raw HTML ever
+ * renders.
  */
 
 import { Fragment, type ReactNode } from "react";
+import { ChartWidget } from "./ChartWidget";
+import type { ChartBlock } from "../types/api";
 
 function escapeHtml(s: string): string {
   return s
@@ -58,7 +62,7 @@ function inline(md: string, keyPrefix: string): ReactNode[] {
 }
 
 interface Block {
-  kind: "p" | "h1" | "h2" | "h3" | "ul" | "ol" | "quote" | "pre" | "hr" | "table";
+  kind: "p" | "h1" | "h2" | "h3" | "ul" | "ol" | "quote" | "pre" | "hr" | "table" | "chart";
   lines: string[];
 }
 
@@ -73,11 +77,14 @@ function parseBlocks(md: string): Block[] {
       continue;
     }
     if (line.startsWith("```")) {
+      // The fence info string names the payload: "chart" carries a
+      // Chart.js JSON config (report_gen's embedded artifacts).
+      const info = line.slice(3).trim().toLowerCase();
       const buf: string[] = [];
       i++;
       while (i < lines.length && !lines[i].startsWith("```")) buf.push(lines[i++]);
       i++; // closing fence
-      blocks.push({ kind: "pre", lines: buf });
+      blocks.push({ kind: info === "chart" ? "chart" : "pre", lines: buf });
       continue;
     }
     if (/^(-{3,}|\*{3,})\s*$/.test(line)) {
@@ -169,6 +176,11 @@ export function Markdown({ md, className = "" }: { md: string; className?: strin
                 <code>{escapeHtml(text)}</code>
               </pre>
             );
+          case "chart":
+            // ```chart fence: {"title": ..., "config": {…}} — render it
+            // as a native chart; an unparsable payload degrades to the
+            // fenced text instead of pretending it isn't there.
+            return <ChartFence key={key} payload={text} />;
           case "hr":
             return <hr key={key} className="my-3 border-line" />;
           case "table": {
@@ -213,5 +225,44 @@ export function Markdown({ md, className = "" }: { md: string; className?: strin
         }
       })}
     </div>
+  );
+}
+
+/** A ```chart fence: the backend embeds `{"title", "config"}` (Chart.js
+ * JSON) in report markdown. Parse → ChartWidget; anything unparsable
+ * renders as the raw fenced text (honest degradation, never blank). */
+function ChartFence({ payload }: { payload: string }) {
+  let block: ChartBlock | null = null;
+  try {
+    const parsed = JSON.parse(payload) as {
+      title?: unknown;
+      config?: unknown;
+    };
+    if (parsed && typeof parsed === "object" && isChartConfig(parsed.config)) {
+      block = {
+        type: "chart",
+        lib: "chartjs",
+        title: typeof parsed.title === "string" ? parsed.title : null,
+        config: parsed.config as Record<string, unknown>,
+      };
+    }
+  } catch {
+    block = null;
+  }
+  if (block) return <ChartWidget block={block} />;
+  return (
+    <pre>
+      <code>{escapeHtml(payload)}</code>
+    </pre>
+  );
+}
+
+/** Chart.js configs are objects carrying a `type` and a `data`. */
+function isChartConfig(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as Record<string, unknown>).type === "string" &&
+    typeof (value as Record<string, unknown>).data === "object"
   );
 }

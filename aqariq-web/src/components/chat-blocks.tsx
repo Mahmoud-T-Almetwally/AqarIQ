@@ -2,29 +2,16 @@
  * Chat block renderers — the widgets of the chat page.
  *
  *  - PropertiesBlock → vertical carousel (scroll-snap, one card prominent)
- *  - ChartBlock      → Chart.js v4 config rendered natively (react-chartjs-2)
+ *  - ChartBlock      → Chart.js v4 config rendered natively (ChartWidget)
  *  - SurveyBlock     → interactive form; answers POST back to resume the graph
- *  - ReportBlock     → collapsible markdown + download widget
+ *                      (two flavors: the criteria survey `sq_*`, and the
+ *                      report tool's questionnaire `rq_*`)
+ *  - ReportBlock     → collapsible markdown (charts render from ```chart
+ *                      fences) + download widget
  */
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import {
-  Chart as ChartJS,
-  CategoryScale,
-  LinearScale,
-  PointElement,
-  LineElement,
-  BarElement,
-  Title,
-  Tooltip,
-  Legend,
-  Filler,
-  ArcElement,
-  type ChartOptions,
-} from "chart.js";
-import { Bar, Line, Pie, Doughnut } from "react-chartjs-2";
 import type {
-  ChartBlock,
   PropertiesBlock,
   ReportBlock,
   SurveyBlock,
@@ -38,22 +25,9 @@ import {
   queryObjectToSearch,
   vocabLabel,
 } from "../lib/format";
-import { IconChart, IconChevronDown, IconChevronUp, IconDownload, IconFileText, IconLayers } from "./icons";
+import { IconChevronDown, IconChevronUp, IconDownload, IconFileText, IconLayers } from "./icons";
 import { Markdown } from "./Markdown";
 import { reportDownloadUrl } from "../api/client";
-
-ChartJS.register(
-  CategoryScale,
-  LinearScale,
-  PointElement,
-  LineElement,
-  BarElement,
-  ArcElement,
-  Title,
-  Tooltip,
-  Legend,
-  Filler,
-);
 
 // ---------------------------------------------------------------------------
 // Properties carousel (vertical)
@@ -151,88 +125,8 @@ export function PropertiesCarousel({
 }
 
 // ---------------------------------------------------------------------------
-// Chart renderer
+// Chart renderer — see ChartWidget.tsx (shared with report markdown)
 // ---------------------------------------------------------------------------
-
-/** Adapt the backend's Chart.js config: dark-mode colors + font. */
-function themedConfig(config: Record<string, unknown>): Record<string, unknown> {
-  const deep = structuredClone(config) as {
-    options?: ChartOptions & { scales?: Record<string, Record<string, unknown>> };
-    data?: { datasets?: Record<string, unknown>[] };
-  };
-  const css = getComputedStyle(document.documentElement);
-  const text = css.getPropertyValue("--text-muted").trim() || "#9aa8a4";
-  const line = css.getPropertyValue("--line").trim() || "#243030";
-  const grid = line + "88";
-
-  const options = (deep.options ??= {}) as Record<string, unknown>;
-  // Chart.js v4 default font
-  (options as { plugins?: Record<string, unknown> }).plugins ??= {};
-  ChartJS.defaults.color = text;
-  ChartJS.defaults.borderColor = grid;
-  ChartJS.defaults.font.family =
-    css.getPropertyValue("--font-sans").trim() || "system-ui, sans-serif";
-
-  if (options.scales && typeof options.scales === "object") {
-    for (const axis of Object.values(options.scales as Record<string, Record<string, unknown>>)) {
-      axis.ticks ??= {};
-      (axis.ticks as Record<string, unknown>).color = text;
-      axis.grid ??= {};
-      (axis.grid as Record<string, unknown>).color = grid;
-    }
-  }
-  return deep as unknown as Record<string, unknown>;
-}
-
-export function ChartWidget({ block }: { block: ChartBlock }) {
-  const cfg = useMemo(() => themedConfig(block.config), [block.config]);
-  const type = (block.config.type as string) ?? "bar";
-
-  const props = { data: cfg.data as never, options: cfg.options as never };
-  let chart: React.ReactNode;
-  switch (type) {
-    case "line":
-      chart = <Line {...props} />;
-      break;
-    case "pie":
-      chart = <Pie {...props} />;
-      break;
-    case "doughnut":
-      chart = <Doughnut {...props} />;
-      break;
-    default:
-      chart = <Bar {...props} />;
-  }
-
-  return (
-    <div className="card overflow-hidden">
-      <div className="flex items-center gap-1.5 border-b border-line px-4 py-2.5">
-        <IconChart size={14} className="text-accent" />
-        <h3 className="text-sm font-semibold">{block.title ?? "Chart"}</h3>
-      </div>
-      <div className="h-72 p-3 sm:h-80">
-        {/* key forces a remount when the theme flips so colors refresh */}
-        <ThemeKey>{chart}</ThemeKey>
-      </div>
-    </div>
-  );
-}
-
-function ThemeKey({ children }: { children: React.ReactNode }) {
-  const [isDark, setIsDark] = useState(() => document.documentElement.classList.contains("dark"));
-  useMemo(() => {
-    const obs = new MutationObserver(() =>
-      setIsDark(document.documentElement.classList.contains("dark")),
-    );
-    obs.observe(document.documentElement, { attributes: true, attributeFilter: ["class"] });
-    return () => obs.disconnect();
-  }, []);
-  return (
-    <div key={isDark ? "d" : "l"} className="h-full w-full">
-      {children}
-    </div>
-  );
-}
 
 // ---------------------------------------------------------------------------
 // Survey form
@@ -251,6 +145,17 @@ export function SurveyForm({
 
   const set = (key: string, value: unknown) => setAnswers((a) => ({ ...a, [key]: value }));
 
+  // The report tool's questionnaire (`rq_*` ids) resumes into the report
+  // generate leg; the criteria survey (`sq_*`) resumes into a property
+  // search. Same wire shape (answers POST to /chat/sessions/:id/survey),
+  // different copy so the user knows what the answers trigger.
+  const isReport = block.id.startsWith("rq_");
+  const subtitle = isReport
+    ? "A few quick picks so the report lands on target."
+    : "A few quick questions so the search lands on target.";
+  const submitLabel = isReport ? "Generate report" : "Apply answers";
+  const submittingLabel = isReport ? "Writing report…" : "Searching…";
+
   const answered = block.questions.filter((q) => {
     if (q.optional) return true;
     const v = answers[q.key];
@@ -262,7 +167,7 @@ export function SurveyForm({
       <div className="border-b border-line bg-accent-soft px-4 py-3">
         <h3 className="text-sm font-semibold text-accent">{block.prompt}</h3>
         <p className="mt-0.5 text-xs text-muted">
-          A few quick questions so the search lands on target.
+          {subtitle}
         </p>
       </div>
 
@@ -282,7 +187,7 @@ export function SurveyForm({
           disabled={submitting || answered < block.questions.length}
           onClick={() => onSubmit(answers)}
         >
-          {submitting ? "Searching…" : "Apply answers"}
+          {submitting ? submittingLabel : submitLabel}
         </button>
       </div>
     </div>

@@ -402,6 +402,10 @@ export interface SurveyQuestion {
 
 export interface SurveyBlock {
   type: "survey";
+  /** Id the resume call echoes. Prefixes name the state machine:
+   * `sq_*` — the criteria survey (answers resume a property search);
+   * `rq_*` — the report tool's questionnaire (answers resume the
+   * report generate leg). Both POST to the same /survey endpoint. */
   id: string;
   prompt: string;
   questions: SurveyQuestion[];
@@ -437,8 +441,11 @@ export interface ChatEnvelope {
 
 export interface ToolEvent {
   tool: string;
-  status: "ok" | "error" | "quota_exceeded" | string;
+  status: "ok" | "error" | "quota_exceeded" | "skipped" | string;
   ms: number;
+  /** For multi-chart turns: which chart of the request this event
+   * tracks (1-based, present only on repeated chart_gen events). */
+  chart?: number;
 }
 
 // ---------------------------------------------------------------------------

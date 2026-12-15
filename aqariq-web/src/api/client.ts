@@ -1,9 +1,9 @@
 /**
  * The AqarIQ API client.
  *
- * One base URL (VITE_API_BASE_URL, empty for the dev proxy), one fetch
- * wrapper with the uniform error envelope, and typed helpers per
- * endpoint. Money stays string end-to-end.
+ * One base URL (see `resolveApiBase`), one fetch wrapper with the
+ * uniform error envelope, and typed helpers per endpoint. Money stays
+ * string end-to-end.
  */
 
 import type {
@@ -28,7 +28,38 @@ import type {
   PropertyListResponse,
 } from "../types/api";
 
-export const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "";
+/**
+ * Where the backend lives.
+ *
+ * The frontend and the backend deploy on different services with
+ * different domains, so "same origin" is only right in dev (the Vite
+ * proxy). Resolution order — first non-empty value wins:
+ *
+ *  1. `window.__AQARIQ_API_BASE_URL__` — runtime injection. `index.html`
+ *     loads `public/config.js` before the bundle; a static host can edit
+ *     that one file after the build and repoint the app at any backend
+ *     without a rebuild.
+ *  2. `VITE_API_BASE_URL` — build-time env (Vercel/Netlify dashboard).
+ *  3. `""` — same-origin relative paths (local dev only: the Vite
+ *     proxy forwards /api → localhost:8000).
+ *
+ * A pasted full API URL (`…/api/v1`) or trailing slashes are tolerated
+ * — the path below always re-appends `/api/v1` itself.
+ */
+function resolveApiBase(): string {
+  const injected = (globalThis as { __AQARIQ_API_BASE_URL__?: unknown })
+    .__AQARIQ_API_BASE_URL__;
+  const fromEnv =
+    typeof injected === "string" && injected.trim()
+      ? injected
+      : ((import.meta.env.VITE_API_BASE_URL as string | undefined) ?? "");
+  return fromEnv
+    .trim()
+    .replace(/\/+$/, "")
+    .replace(/\/api\/v1$/i, "");
+}
+
+export const API_BASE = resolveApiBase();
 const V1 = `${API_BASE}/api/v1`;
 
 export class ApiError extends Error {

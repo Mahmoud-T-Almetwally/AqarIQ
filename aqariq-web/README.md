@@ -34,17 +34,28 @@ npm run dev
 
 ### Environment variables
 
-Create `.env.local` (or set at build time) — all optional:
+The frontend and the backend deploy on **different services with different
+domains**, so the deployed app must point at the API explicitly. The base
+URL is resolved at startup — first non-empty value wins:
+
+1. **Runtime** — `dist/config.js` (from `public/config.js`) sets
+   `window.__AQARIQ_API_BASE_URL__`. Edit that one file on any static host
+   after the build to repoint the app at any backend — no rebuild needed.
+2. **Build time** — `VITE_API_BASE_URL` (`.env.local`, or the host's build
+   env such as the Vercel dashboard).
+3. **Same origin** — empty base, valid only in local dev (the Vite proxy).
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VITE_API_BASE_URL` | *(empty — same origin)* | Backend base URL. Empty in dev (Vite proxy), the deployed Render URL in production |
+| `VITE_API_BASE_URL` | *(empty — same origin)* | Backend base URL at build time. Trailing slashes and a pasted full `/api/v1` path are normalized away. |
+| `window.__AQARIQ_API_BASE_URL__` (in `public/config.js`) | *(empty — falls through to the build-time value)* | Backend base URL at runtime; overrides the build-time value. |
 
 The dev proxy in `vite.config.ts` forwards `/api` to `http://localhost:8000`,
 so the browser talks to one origin — **SSE streaming included**. In production
-the SSE stream must come straight from the backend origin; set
-`VITE_API_BASE_URL=https://your-api.onrender.com` and add the frontend origin
-to the backend's `CORS_ORIGINS`.
+the SSE stream must come straight from the backend origin; set one of the two
+above (e.g. `VITE_API_BASE_URL=https://your-api.onrender.com`, or edit
+`dist/config.js` after a build) and add the frontend origin to the backend's
+`CORS_ORIGINS`.
 
 ### Mock backend for UI work
 
@@ -148,7 +159,8 @@ instead of letting requests fail with 429s.
   location id; wire it from your compound picker when integrating (the mock
   does not serve real polygons).
 - **Build**: `npm run build` → `dist/` (deploy to Vercel/Netlify/any static
-  host; set `VITE_API_BASE_URL` at build time). `tsc -b` gates the build.
+  host; point at the backend via `VITE_API_BASE_URL` at build time or by
+  editing `dist/config.js` afterwards). `tsc -b` gates the build.
 - The bundle is ~240 KB gzipped (Leaflet + Chart.js). If it matters later,
   code-split the two pages with `React.lazy`.
 

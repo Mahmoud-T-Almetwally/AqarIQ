@@ -18,7 +18,9 @@ import type { ChatBlock, ChatEnvelope, ToolEvent } from "../types/api";
 export interface TurnCallbacks {
   onSession?: (session: { id: string; created_at: string | null; last_active_at: string | null }) => void;
   onMessageStart?: () => void;
-  onToolStart?: (tool: string) => void;
+  /** `chart` is the 1-based index on multi-chart turns (chart_gen runs
+   * once per requested chart). */
+  onToolStart?: (tool: string, chart?: number) => void;
   onToolEnd?: (event: ToolEvent) => void;
   onBlock?: (block: ChatBlock) => void;
   onHeartbeat?: () => void;
@@ -49,8 +51,8 @@ function dispatch(event: ParsedEvent, cb: TurnCallbacks) {
       cb.onMessageStart?.();
       break;
     case "tool_start": {
-      const payload = parse<{ tool: string }>();
-      if (payload?.tool) cb.onToolStart?.(payload.tool);
+      const payload = parse<{ tool: string; chart?: number }>();
+      if (payload?.tool) cb.onToolStart?.(payload.tool, payload.chart);
       break;
     }
     case "tool_end": {

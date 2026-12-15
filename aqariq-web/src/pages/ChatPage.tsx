@@ -2,10 +2,13 @@
  * Chat page — the AI analyst.
  *
  * Standard chat layout + the extras the spec calls for:
- *  - live tool activity (tool_start/tool_end SSE events, with status + ms)
+ *  - live tool activity (tool_start/tool_end SSE events, with status + ms;
+ *    multi-chart turns carry a 1-based chart index on each event)
  *  - block renderers: text (markdown), properties (vertical carousel),
- *    chart (Chart.js), survey (answers resume the graph), report
- *    (download widget)
+ *    chart (Chart.js — one message may stream several), survey (answers
+ *    resume the graph: the criteria survey `sq_*` resumes a search, the
+ *    report questionnaire `rq_*` resumes report generation), report
+ *    (download widget; embedded ```chart fences render as charts)
  *  - quota awareness: GET /chat/quota disables the send button honestly
  *
  * The turn streams over SSE; `done` replaces live blocks with the
@@ -26,15 +29,16 @@ import type {
   ChatEnvelope,
   ChatSessionInfo,
   ChatQuota,
+  SurveyBlock,
   ToolEvent,
 } from "../types/api";
 import { Markdown } from "../components/Markdown";
 import {
-  ChartWidget,
   PropertiesCarousel,
   ReportWidget,
   SurveyForm,
 } from "../components/chat-blocks";
+import { ChartWidget } from "../components/ChartWidget";
 import { PropertyDrawer } from "../components/PropertyDrawer";
 import {
   IconAlert,
@@ -81,7 +85,7 @@ const TOOL_LABELS: Record<string, string> = {
   stats_search: "Reading market stats",
   chart_gen: "Building chart",
   survey_gen: "Designing questions",
-  report_gen: "Writing report",
+  report_gen: "Preparing report",
 };
 
 export default function ChatPage() {
@@ -193,15 +197,29 @@ export default function ChatPage() {
             setSessionId(s.id);
           },
           onMessageStart: () => updateAssistant((a) => ({ ...a })),
-          onToolStart: (tool) =>
+          onToolStart: (tool, chart) =>
             updateAssistant((a) => ({
               ...a,
-              tools: [...(a.tools ?? []), { tool, status: "running", ms: 0 }],
+              tools: [
+                ...(a.tools ?? []),
+                { tool, status: "running", ms: 0, ...(chart !== undefined ? { chart } : {}) },
+              ],
             })),
           onToolEnd: (ev) =>
             updateAssistant((a) => {
               const tools = [...(a.tools ?? [])];
-              const idx = tools.map((t) => t.tool).lastIndexOf(ev.tool);
+              // Multi-chart turns: match the entry with the same chart
+              // index; otherwise the latest entry for the tool.
+              let idx = -1;
+              if (ev.chart !== undefined) {
+                for (let i = tools.length - 1; i >= 0; i--) {
+                  if (tools[i].tool === ev.tool && tools[i].chart === ev.chart) {
+                    idx = i;
+                    break;
+                  }
+                }
+              }
+              if (idx < 0) idx = tools.map((t) => t.tool).lastIndexOf(ev.tool);
               if (idx >= 0) tools[idx] = ev;
               else tools.push(ev);
               return { ...a, tools };
@@ -323,28 +341,26 @@ export default function ChatPage() {
   }, []);
 
   const submitSurveyAnswers = useCallback(
-    async (answers: Record<string, unknown>) => {
-      if (!sessionId) return;
-      // Find the latest survey block to get its id.
-      let surveyId: string | null = null;
-      for (const turn of turns) {
-        for (const block of turn.blocks ?? []) {
-          if (block.type === "survey") surveyId = block.id;
-        }
-      }
-      if (!surveyId) return;
-
+    async (surveyBlock: SurveyBlock, answers: Record<string, unknown>) => {
+      if (!sessionId || surveySubmitting) return;
+      const isReport = surveyBlock.id.startsWith("rq_");
       setSurveySubmitting(true);
       setSurveyOpen(false);
       setTurns((t) => [
         ...t,
-        { role: "user", content: `Survey answers: ${Object.entries(answers).map(([k, v]) => `${k} = ${v}`).join(", ")}` },
-        { role: "assistant", blocks: [], tools: [], streaming: true },
+        {
+          role: "user" as const,
+          content: `${isReport ? "Report answers" : "Survey answers"}: ${Object.entries(answers)
+            .map(([k, v]) => `${k} = ${v}`)
+            .join(", ")}`,
+        },
+        { role: "assistant" as const, blocks: [], tools: [], streaming: true },
       ]);
 
       try {
-        // The survey endpoint answers JSON (not SSE) — the structured path.
-        const envelope = await submitSurvey(sessionId, surveyId, answers);
+        // The survey endpoint answers JSON (not SSE) — the structured
+        // path both surveys share (criteria resume + report resume).
+        const envelope = await submitSurvey(sessionId, surveyBlock.id, answers);
         setTurns((t) => {
           const copy = [...t];
           const last = copy[copy.length - 1];
@@ -379,7 +395,7 @@ export default function ChatPage() {
         setSurveySubmitting(false);
       }
     },
-    [sessionId, turns, refreshQuota],
+    [sessionId, surveySubmitting, refreshQuota],
   );
 
   const stop = useCallback(() => {
@@ -391,15 +407,19 @@ export default function ChatPage() {
   const sendDisabled =
     streaming || quotaExhausted || (!input.trim() && pendingFiles.length === 0);
 
+  /** The survey awaiting an answer — only from the LAST assistant turn.
+   * A questionnaire in an older turn was already answered (submitting it
+   * again would 409), so once a newer reply exists it is not pending. */
   const pendingSurvey = useMemo(() => {
     if (!surveyOpen) return null;
     for (let i = turns.length - 1; i >= 0; i--) {
       const t = turns[i];
-      if (t.role !== "assistant") continue;
+      if (t.role !== "assistant" || t.streaming) continue;
       for (let j = (t.blocks?.length ?? 0) - 1; j >= 0; j--) {
         const b = t.blocks![j];
         if (b.type === "survey") return b;
       }
+      break; // newest assistant turn only
     }
     return null;
   }, [turns, surveyOpen]);
@@ -520,7 +540,7 @@ export default function ChatPage() {
               <div className="mt-4">
                 <SurveyForm
                   block={pendingSurvey}
-                  onSubmit={submitSurveyAnswers}
+                  onSubmit={(answers) => void submitSurveyAnswers(pendingSurvey, answers)}
                   submitting={surveySubmitting}
                 />
               </div>
@@ -810,17 +830,21 @@ function TurnBubble({
 
 function ToolChip({ event }: { event: ToolEvent }) {
   const label = TOOL_LABELS[event.tool] ?? event.tool.replace(/_/g, " ");
+  // Multi-chart turns run chart_gen once per requested chart; the index
+  // (1-based, from the backend's tool events) keeps the chips distinct.
+  const withIndex =
+    event.chart !== undefined ? `${label} ${event.chart}` : label;
   if (event.status === "running") {
     return (
       <span className="chip aq-pulse border-accent/40 text-accent">
-        <IconWrench size={10} /> {label}
+        <IconWrench size={10} /> {withIndex}
       </span>
     );
   }
   if (event.status === "ok") {
     return (
       <span className="chip border-emerald-500/30 bg-emerald-500/10 text-emerald-500">
-        <IconCheck size={10} /> {label}
+        <IconCheck size={10} /> {withIndex}
         <span className="tabular-nums opacity-70">{event.ms}ms</span>
       </span>
     );
@@ -828,13 +852,21 @@ function ToolChip({ event }: { event: ToolEvent }) {
   if (event.status === "quota_exceeded") {
     return (
       <span className="chip border-amber-500/30 bg-amber-500/10 text-amber-500">
-        <IconAlert size={10} /> {label} — quota
+        <IconAlert size={10} /> {withIndex} — quota
+      </span>
+    );
+  }
+  if (event.status === "skipped") {
+    // A chart that could not be built: folded into the reply, not an error.
+    return (
+      <span className="chip border-line bg-surface-2 text-faint">
+        <IconAlert size={10} /> {withIndex} — skipped
       </span>
     );
   }
   return (
     <span className="chip border-red-500/30 bg-red-500/10 text-red-500">
-      <IconAlert size={10} /> {label} — {event.status}
+      <IconAlert size={10} /> {withIndex} — {event.status}
     </span>
   );
 }
