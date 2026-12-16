@@ -452,8 +452,8 @@ def downscale_image(payload: bytes, mime: str) -> bytes | None:
     except ImportError:
         return payload if mime in ALLOWED_IMAGE_MIME else None
     try:
-        with Image.open(io.BytesIO(payload)) as image:
-            image = image.convert("RGB")
+        with Image.open(io.BytesIO(payload)) as raw:
+            image = raw.convert("RGB")
             long_edge = max(image.size)
             if long_edge > MAX_IMAGE_PIXELS:
                 scale = MAX_IMAGE_PIXELS / long_edge
