@@ -27,7 +27,6 @@ import argparse
 import json
 import random
 import re
-import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -913,26 +912,26 @@ class Handler(BaseHTTPRequestHandler):
             "floor_plan_urls": [],
             "master_plan_url": None,
             "listings": [{
-                "id": i, "platform": l.platform, "source_url": l.source_url,
+                "id": i, "platform": listing.platform, "source_url": listing.source_url,
                 "listing_ref": f"MOCK-{pid}-{i}",
-                "broker_name": l.broker_name, "agent_name": l.agent_name,
-                "listed_date": l.listed_date,
-                "title_raw": l.title_raw,
+                "broker_name": listing.broker_name, "agent_name": listing.agent_name,
+                "listed_date": listing.listed_date,
+                "title_raw": listing.title_raw,
                 "first_seen_at": "2026-11-02T09:00:00+00:00",
                 "last_seen_at": "2026-11-15T02:00:00+00:00",
                 "financials": {
-                    "payment_scheme": l.payment_scheme,
-                    "payment_frequency": l.payment_frequency,
-                    "price_egp": _money(l.price_egp),
-                    "price_per_m2": _money(int(l.price_egp / p.size_m2)),
-                    "down_payment_egp": _money(l.down_payment_egp)
-                        if l.down_payment_egp else None,
-                    "installment_years": l.installment_years,
-                    "monthly_payment_egp": _money(l.monthly_payment_egp)
-                        if l.monthly_payment_egp else None,
+                    "payment_scheme": listing.payment_scheme,
+                    "payment_frequency": listing.payment_frequency,
+                    "price_egp": _money(listing.price_egp),
+                    "price_per_m2": _money(int(listing.price_egp / p.size_m2)),
+                    "down_payment_egp": _money(listing.down_payment_egp)
+                        if listing.down_payment_egp else None,
+                    "installment_years": listing.installment_years,
+                    "monthly_payment_egp": _money(listing.monthly_payment_egp)
+                        if listing.monthly_payment_egp else None,
                     "currency": "EGP",
                 },
-            } for i, l in enumerate(p.listings, 1)],
+            } for i, listing in enumerate(p.listings, 1)],
         })
         self._json(d)
 
@@ -1084,8 +1083,6 @@ class Handler(BaseHTTPRequestHandler):
         self._json(envelope)
 
     def _survey_turn(self, sid: str, payload: dict) -> None:
-        answers = payload.get("answers") or {}
-        tools = [{"tool": "report_gen", "status": "ok", "ms": 2260}]
         blocks = [
             {"type": "text", "md": "Here is your report — generated from the "
              "dataset, charts included. You can download it below."},
@@ -1093,7 +1090,6 @@ class Handler(BaseHTTPRequestHandler):
              "title": "New Cairo — Residential Market Report",
              "md": REPORT_MD, "pdf_url": None},
         ]
-        loc = answers.get("location") or "New Cairo"
         envelope = {
             "version": 1, "session_id": sid,
             "message_id": len(CHAT["messages"]) + 2,
