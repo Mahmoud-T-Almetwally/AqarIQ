@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="AqarIQ logo">
+  <!-- AqarIQ icon — the favicon identity, scaled: a teal rounded square,
+       a white house, and ascending market bars inside it. -->
+  <defs>
+    <linearGradient id="aqariq-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#14b8a6"/>
+      <stop offset="1" stop-color="#0f766e"/>
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="url(#aqariq-bg)"/>
+  <!-- roof -->
+  <polygon points="64,24 100,56 28,56" fill="#ffffff"/>
+  <!-- walls -->
+  <rect x="36" y="56" width="56" height="42" rx="2" fill="#ffffff"/>
+  <!-- ascending market bars cut into the house -->
+  <rect x="47" y="80" width="9" height="12" rx="1.5" fill="#0f766e"/>
+  <rect x="60" y="72" width="9" height="20" rx="1.5" fill="#0f766e"/>
+  <rect x="73" y="64" width="9" height="28" rx="1.5" fill="#0f766e"/>
+</svg>

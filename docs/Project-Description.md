@@ -1,10 +1,10 @@
-# RealEstateAnalysis — Project Description
+# AqarIQ — Project Description
 
 ### **Project Overview**
 
 A production-grade, AI-driven real estate platform tailored for the Egyptian market (Primary & Resale). It ingests data from major Egyptian portals (Aqarmap, PropertyFinder) and features an advanced LLM chatbot capable of generating customized charts, market reports, and dynamic surveys (outputting frontend UI data, not generating images) based on natural language queries.
 
-The platform runs end-to-end on a **100% free-tier cloud stack, no credit card required**, and this is treated as a first-class architectural constraint rather than an afterthought: the single-service deployment, the consolidation of the search tier onto Postgres, the in-process ETL consumer, and the choice of Neon's built-in object storage as the data lake all exist to fit verified free-tier limits instead of fighting them. The repository is a monorepo — `scrapers/` and `src/` hold the Python backend described here, and `web/` is reserved for the Next.js frontend deployed on Vercel.
+The platform runs end-to-end on a **100% free-tier cloud stack, no credit card required**, and this is treated as a first-class architectural constraint rather than an afterthought: the single-service deployment, the consolidation of the search tier onto Postgres, the in-process ETL consumer, and the choice of Neon's built-in object storage as the data lake all exist to fit verified free-tier limits instead of fighting them. The repository is a monorepo — `scrappers/` and `src/` hold the Python backend described here, and `aqariq-web/` is the React SPA frontend (Vite + React 19; served as a static bundle, streamed to over SSE directly from the backend).
 
 ---
 
@@ -27,7 +27,7 @@ All limits below were verified against provider documentation as of November 202
 
 | # | Layer | Service · Plan | Verified free-tier limits | Notes |
 |---|---|---|---|---|
-| 1 | Frontend (`web/`) | Vercel Hobby | 100 GB bandwidth | Never sleeps; serves public listing pages via CDN |
+| 1 | Frontend (`aqariq-web/`) | Vercel Hobby | 100 GB bandwidth | Never sleeps; the React SPA served as a static bundle via CDN |
 | 2 | API + ETL consumer (one service) | Render Free | 0.1 CPU / 512 MB · 750 instance-hrs per workspace · 5 GB bandwidth · 500 build-min | 15-min idle sleep countered by keep-alive pings (~1 min cold boot) |
 | 3 | Database + data lake | Neon Free | 1 GB Postgres · 5 GB S3-compatible object storage · 100 CU-hrs/mo · 10 branches | Left to sleep (5-min autosuspend); cold start absorbed by Redis |
 | 4 | Cache & counters | Upstash Redis Free | ~250 MB · 500K commands/mo · 10 GB bandwidth | Never sleeps; sits in front of every hot read |
@@ -40,7 +40,7 @@ All limits below were verified against provider documentation as of November 202
 
 **Hard rules that shape the architecture:**
 
-- **One Render service, two roles.** The 750 free instance-hours are per *workspace*, not per service: one always-on service consumes ~732 h/month, and a second resident process would push the workspace to ~1,460 h and trigger mid-month suspension of every free service. The RabbitMQ consumer therefore runs as an in-process asyncio task started in FastAPI's lifespan (`src/etl/consumer.py`), and a scheduled GitHub Actions workflow drains the queue as a safety net if the consumer ever lags.
+- **One Render service, two roles.** The 750 free instance-hours are per *workspace*, not per service: one always-on service consumes ~732 h/month, and a second resident process would push the workspace to ~1,460 h and trigger mid-month suspension of every free service. The RabbitMQ consumer therefore runs as an in-process asyncio task started in FastAPI's lifespan (`src/etl/consumer.py` — deferred with the static-dataset pivot; see the note above), and a scheduled GitHub Actions workflow drains the queue as a safety net if the consumer ever lags.
 - **UptimeRobot never pings Neon.** A 5-minute DB ping would keep Neon's compute awake ~730 h/month ≈ 180 CU-hrs against a 100 CU-hr cap, causing mid-month suspension. `/health` returns a static 200 with no database, Redis, or AMQP calls; Neon's 0.5–1.5 s cold start is absorbed by placing Upstash (never sleeps) in front of all hot reads. Projected steady-state usage is ~45–120 CU-hrs/month — tight but viable, and hitting the cap suspends compute gracefully (no bill) while cached listings and stats keep serving from Redis. Development and CI use a separate free Neon project (100 projects allowed), giving an independent CU and storage budget.
 - **No credit card anywhere.** Cloudflare R2 was rejected as the data lake because enabling it requires a payment method even on the free tier. The lake runs on Neon's built-in S3-compatible Object Storage instead, and `src/services/storage_client.py` keeps a single adapter seam so a future R2 (or any S3) swap remains a one-file change.
 - **One region.** Render, Neon, Upstash, and CloudAMQP are pinned to a single region (EU/Frankfurt, closest to Egypt) to keep the request path low-latency.
@@ -80,7 +80,7 @@ Total Postgres footprint at ~20K properties is ~480 MB of the 1 GB cap (storing 
 
 To decouple scraping from database insertion and ensure resilience against website UI changes, we use a 5-stage pipeline:
 
-*   **Stage 1 — Orchestration & Ingestion (GitHub Actions + Scrapy + Playwright):** Apache Airflow was replaced with GitHub Actions (cron schedules + `workflow_run` chaining): scraping needs scheduled execution, not a resident orchestrator, and GHA is free on public repos. `scrapers/` is a real Scrapy project, so AUTOTHROTTLE, retries, and dupefiltering come for free with per-spider tuning. Rotating proxies are a paid service, so the anti-blocking strategy is *polite scraping*: sitemap-driven discovery, hard throttling (~3–5 s/page), off-peak odd-minute crons, realistic browser fingerprints, and content-hash skipping so unchanged pages are not refetched. Bots dump compressed raw JSON into the lake; the Scrapy item pipeline then publishes one queue message per listing.
+*   **Stage 1 — Orchestration & Ingestion (GitHub Actions + Scrapy + Playwright):** Apache Airflow was replaced with GitHub Actions (cron schedules + `workflow_run` chaining): scraping needs scheduled execution, not a resident orchestrator, and GHA is free on public repos. `scrappers/` is a real Scrapy project, so AUTOTHROTTLE, retries, and dupefiltering come for free with per-spider tuning. Rotating proxies are a paid service, so the anti-blocking strategy is *polite scraping*: sitemap-driven discovery, hard throttling (~3–5 s/page), off-peak odd-minute crons, realistic browser fingerprints, and content-hash skipping so unchanged pages are not refetched. Bots dump compressed raw JSON into the lake; the Scrapy item pipeline then publishes one queue message per listing.
 *   **Stage 2 — Message Queue (RabbitMQ via CloudAMQP):** notifies the system that new raw data is ready for processing. Kafka was dropped as operationally unjustifiable at this volume (~2K messages/night ≈ 6% of the monthly quota). The real constraint is the 20K queued-message cap, so queue depth is checked on a schedule with an alert at 5K, poison messages go to a DLQ, and consumption is idempotent, keyed on `content_hash`.
 *   **Stage 3 — Normalization (`etl/normalizer.py` + `etl/arabic.py`):** a consumer listens to the queue and enforces strict Pydantic data contracts. Bilingual cleaning lives in a dedicated, unit-tested `arabic.py` module: Arabic-Indic digits and word numerals ("١٠ مليون" → 10000000), diacritics/tatweel stripping, and alef-form unification — the same normalization is reused before both full-text indexing and deduplication.
 *   **Stage 4 — LLM Feature Extraction (`etl/extractor.py` on Groq `gpt-oss-120b`):** parses messy, free-text broker descriptions to extract structured data (finishing status, delivery date, amenities) missing from the source site's dropdowns. Descriptions are batched 8–10 per request against a strict JSON schema and run nightly when chat traffic is zero: 2K listings ÷ 8 ≈ 250 requests, comfortably inside the 1K RPD quota while Gemini's 500 RPD stays reserved for chat. Content-hash skipping (most re-scraped listings are unchanged) cuts nightly LLM spend by ~75–90%.
@@ -163,189 +163,123 @@ An advanced, multi-agent AI system avoiding the slow/expensive "single LLM" appr
 
 ### **7. Repository Structure**
 
-```text
+The actual monorepo layout (generated files under `data/` are gitignored —
+regenerate via the pipeline below):
 
-RealEstateAnalysis/
-├── alembic/
-│   ├── versions/
-│   │   ├── 0001_extensions.py
-│   │   ├── 0002_core_tables.py
-│   │   ├── 0003_chat_tables.py
-│   │   ├── 0004_market_stats_hnsw.py
-│   │   ├── 0005_schema_pivot.py
-│   │   └── 0006_agent_core.py
+```text
+AqarIQ/
+├── alembic/                       # migrations: 0001 extensions → 0006 agent_core
 │   ├── env.py
-│   └── script.py.mako
-├── data/                  # generated, gitignored — regenerate via
-│   └── processed/         # `python -m src.etl.pipeline` (see pivot note)
-│       ├── 01_validated.jsonl.gz
-│       ├── 02_hygiene.jsonl.gz
-│       ├── 03_canonical.jsonl.gz
-│       ├── 04_located.jsonl.gz
-│       ├── 05_financial.jsonl.gz
-│       ├── 06_enriched.jsonl.gz
-│       ├── 07_merged.jsonl
-│       ├── compound_registry.json
-│       ├── dedup_review_queue.json
-│       ├── dedup_stats.json
-│       ├── embeddings_cache.json
-│       ├── embeddings.jsonl
-│       ├── embeddings_summary.json
-│       ├── extraction_cache.json
-│       ├── flags_summary.json
-│       ├── manifest.json
-│       ├── market_stats.json
-│       └── properties.jsonl
-├── .github/
-│   └── workflows/
-│       └── ci.yml
-├── scrappers/             # development artifact — never deployed (pivot note)
-│   ├── checkpoints/       # gitignored crawl state
-│   │   ├── nawy.ckpt.json
-│   │   └── property_finder.ckpt.json
-│   ├── rea/
+│   └── versions/                  # 0001 extensions, 0002 core, 0003 chat,
+│       └── ...                    # 0004 market_stats+HNSW, 0005 schema pivot,
+│                                  # 0006 agent core
+├── .github/workflows/ci.yml       # lint · mypy · tests · scrapers gate · live-verify
+├── scrappers/                     # development artifact — never deployed (pivot note)
+│   ├── rea/                       # the real Scrapy project
 │   │   ├── spiders/
 │   │   │   ├── nawy.py
 │   │   │   └── property_finder.py
-│   │   ├── checkpoint.py
-│   │   ├── dedup.py
-│   │   ├── __init__.py
-│   │   ├── items.py
-│   │   ├── middlewares.py
-│   │   ├── pipelines.py
-│   │   ├── settings.py
-│   │   └── utils.py
-│   ├── scrapy.cfg
-│   └── unified_output.jsonl   # gitignored — output of the local crawl
+│   │   ├── settings.py · items.py · pipelines.py · middlewares.py
+│   │   ├── checkpoint.py          # resumable crawl state
+│   │   ├── dedup.py · utils.py
+│   │   └── scrapy.cfg
+│   └── checkpoints/               # gitignored crawl state
 ├── scripts/
-│   ├── build_fixture.py
-│   ├── data_quality_report.md
-│   ├── data_quality_report.py
-│   ├── eda_report.md
-│   ├── explore_data.py
-│   ├── seed_db.py
-│   ├── smoke_core.py
-│   └── verify_api_live.py    # live-stack verifier (CI job: live-verify)
+│   ├── seed_db.py                 # idempotent seed (locations get-or-create,
+│   │                              # listings/financials/stats upsert)
+│   ├── verify_api_live.py         # live-stack verifier (CI job: live-verify)
+│   ├── smoke_core.py              # offline smoke: app factory, /health, migrations
+│   ├── build_fixture.py           # small fixture builder for CI live-verify
+│   ├── explore_data.py            # EDA over the raw snapshot
+│   ├── data_quality_report.py     # → data_quality_report.md
+│   └── eda_report.md · data_quality_report.md
 ├── src/
 │   ├── agent/
+│   │   ├── graph.py               # orchestrator: guard → decision → tools → synthesis
+│   │   ├── intent.py              # Jev: SR decision routing + heuristic fallback
+│   │   ├── guardrails.py          # injection defense + prompt-guard classifier
+│   │   ├── prompts.py             # prompts + decision question set + chart markers
+│   │   ├── state.py               # AgentState/Criteria: JSONB-snapshot state machine
+│   │   ├── blocks.py              # the response envelope: block models + SSE frames
 │   │   ├── llm/
-│   │   │   ├── pool.py
-│   │   │   └── usage.py
-│   │   ├── tools/
-│   │   │   ├── chart_gen.py
-│   │   │   ├── db_search.py
-│   │   │   ├── report_gen.py
-│   │   │   ├── semantic_search.py
-│   │   │   ├── stats_search.py
-│   │   │   └── survey_gen.py
-│   │   ├── gaurdrails.py
-│   │   ├── graph.py
-│   │   ├── intent.py
-│   │   ├── prompts.py
-│   │   └── state.py
+│   │   │   ├── pool.py             # failover chains: LLMPool (chat + decide)
+│   │   │   ├── keys.py             # KeyRing/KeyRingSet: rotation + admission
+│   │   │   ├── quotas.py           # per-model free-tier catalog + day-window math
+│   │   │   ├── routing.py          # task profiles → failover chains (env-overridable)
+│   │   │   ├── telemetry.py        # usage tracking (dims, windows, events)
+│   │   │   └── sr.py               # the vLLM-SR System One decision client
+│   │   └── tools/
+│   │       ├── base.py             # ToolContext, ToolError, TOOL_REGISTRY
+│   │       ├── db_search.py        # criteria → filters → PropertiesRepository
+│   │       ├── filters.py          # model-authored filters: alias/coerce/validate
+│   │       ├── queries.py          # the intrinsic query engine: (x, y) column model
+│   │       ├── stats_search.py     # market_stats reads + location resolution
+│   │       ├── chart_gen.py        # {x, y, type, filters} → Chart.js configs
+│   │       ├── survey_gen.py       # missing-criteria surveys (LLM + template floor)
+│   │       ├── report_gen.py       # multi-turn report: questionnaire → generate
+│   │       └── semantic_search.py  # hybrid vector+FTS (RRF) + QueryEmbedder
 │   ├── api/
-│   │   ├── chat.py
-│   │   ├── deps.py
-│   │   ├── internal.py
-│   │   ├── properties.py
-│   │   ├── router.py
-│   │   ├── schemas.py
-│   │   └── stats.py
-│   ├── core/
-│   │   ├── config.py
-│   │   ├── exceptions.py
-│   │   ├── __init__.py
-│   │   ├── logging.py
-│   │   ├── rate_limit.py
-│   │   └── security.py
+│   │   ├── router.py               # aggregates chat, properties, locations, stats, internal
+│   │   ├── properties.py · locations.py · stats.py · meta.py
+│   │   ├── chat.py · chat_schemas.py   # the HTTP/SSE surface + request models
+│   │   ├── usage.py · internal.py      # /internal/* (shared secret)
+│   │   ├── deps.py · schemas.py        # wiring + the response envelope
+│   ├── core/                      # config, security (HMAC identity), rate limiting,
+│   │                              # exceptions, logging
 │   ├── db/
-│   │   ├── __init__.py
-│   │   ├── models.py
-│   │   └── session.py
+│   │   ├── models.py               # geoalchemy2, pgvector, JSONB types
+│   │   ├── search.py               # the Tier-3 query builder: FTS + trgm + facets
+│   │   │                           # + vector hybrid (deliberate home of query
+│   │   │                           # construction — never accretes in CRUD)
+│   │   ├── session.py
+│   │   └── repositories/           # per-aggregate: properties, locations,
+│   │                               # market_stats, chat
 │   ├── etl/
-│   │   ├── arabic.py
-│   │   ├── contracts.py
-│   │   ├── deduplicator.py
-│   │   ├── embedder.py
-│   │   ├── extractor.py
-│   │   ├── financials.py
-│   │   ├── flags.py
-│   │   ├── geo.py
-│   │   ├── __init__.py
-│   │   ├── normalizer.py
-│   │   ├── pipeline.py
-│   │   └── vocab.py
-│   ├── services/
-│   │   ├── __init__.py
-│   │   ├── llm_client.py
-│   │   ├── mq_client.py
-│   │   ├── rate_limit.py
-│   │   ├── redis_client.py
-│   │   └── storage_client.py
-│   ├── __init__.py
-│   └── main.py
+│   │   ├── pipeline.py             # stage orchestration (Stages 1–7, checkpoints)
+│   │   ├── normalizer.py · arabic.py · contracts.py
+│   │   ├── extractor.py            # Groq batched LLM extraction
+│   │   ├── embedder.py             # text+image → halfvec(768)
+│   │   ├── deduplicator.py · financials.py · geo.py · flags.py · vocab.py
+│   ├── services/                  # thin provider clients — the adapter seams:
+│   │   ├── llm_client.py           # policy-driven OpenAI-compatible transport
+│   │   ├── llm_status.py           # documented per-provider status policies
+│   │   ├── redis_client.py · mq_client.py · storage_client.py · rate_limit.py
+│   └── main.py                     # app factory + lifespan
 ├── tests/
-│   ├── fixtures/
-│   │   └── sample_listings.jsonl
-│   ├── integration/
-│   ├── unit/
-│   │   ├── api/
-│   │   │   └── test_lifespan.py
-│   │   ├── core/
-│   │   │   ├── test_config.py
-│   │   │   ├── test_exceptions.py
-│   │   │   └── test_logging.py
-│   │   ├── db/
-│   │   │   ├── test_db_models.py
-│   │   │   ├── test_db_session.py
-│   │   │   └── test_migrations.py
-│   │   ├── etl/
-│   │   │   ├── conftest.py
-│   │   │   ├── test_arabic.py
-│   │   │   ├── test_contracts.py
-│   │   │   ├── test_deduplicator.py
-│   │   │   ├── test_embedder.py
-│   │   │   ├── test_extractor.py
-│   │   │   ├── test_financials.py
-│   │   │   ├── test_geo.py
-│   │   │   ├── test_pipeline.py
-│   │   │   └── test_vocab.py
-│   │   └── services/
-│   │       ├── test_llm_client.py
-│   │       ├── test_mq_client.py
-│   │       ├── test_rate_limit.py
-│   │       ├── test_redis_client.py
-│   │       └── test_storage_client.py
-│   └── conftest.py
-├── web/
-├── alembic.ini
-├── .gitignore
-├── LICENSE.txt
-├── mypy.ini
-├── Project-Description.md
-├── pytest.ini
-├── README.md
-├── requirements-dev.txt
-├── requirements-scrapers.txt   # dev-only (scrappers/ artifact)
-├── requirements.txt
-└── ruff.toml
+│   ├── conftest.py
+│   ├── fixtures/sample_listings.jsonl
+│   ├── unit/                      # core · etl · db · services · agent · llm · api
+│   └── integration/                # real-LLM scenario tests (GEMINI_API_KEY-gated)
+├── aqariq-web/                    # the React SPA frontend (its own README)
+│   ├── src/
+│   │   ├── pages/                 # Landing · Browse (map-first) · Chat
+│   │   ├── components/            # MapView, FilterControls, PropertyCard/Drawer,
+│   │   │                          # chat-blocks (carousel, chart, survey, report)
+│   │   ├── api/                   # typed fetch client + SSE stream reader
+│   │   └── types/api.ts           # wire types mirroring src/api + blocks
+│   └── scripts/mock_backend.py    # stdlib-only mock of the whole API surface
+├── .env.example                   # every knob, documented
+├── requirements.txt · requirements-dev.txt · requirements-scrapers.txt
+├── pytest.ini · ruff.toml · mypy.ini · alembic.ini
+├── LICENSE.txt (MIT)
+└── README.md
 ```
 
 Package responsibilities:
 
-- **`alembic/`** — migrations: `0001` extensions (`postgis`, `vector`, `pg_trgm`, `unaccent`), `0002` core tables, `0003` chat tables, `0004` `market_stats` + HNSW index. Geometry columns use geoalchemy2-aware migrations.
-- **`scrapers/`** — real Scrapy project (`scrapy.cfg` + `rea/` package): `settings/items/pipelines/middlewares` plus the `aqarmap` and `property_finder` spiders. `pipelines.py` owns Stages 1→2: raw dump to the lake, then publish to the queue.
-- **`src/agent/`** — LangGraph `graph.py` and `state.py` (history, intent, criteria, artifacts, `awaiting_criteria`), `intent.py` (the Jev client), `guardrails.py` (injection defense, plus the optional prompt-guard classifier), `prompts.py`; `llm/pool.py` (failover chain) and `llm/usage.py` (budget counters → Redis); the six tools.
-- **`src/api/`** — FastAPI routers; `schemas.py` owns the response envelope; `internal.py` holds the shared-secret endpoints for GitHub Actions.
-- **`src/core/`** — config, exceptions, logging, per-IP rate limiting, security (shared secret, CORS).
-- **`src/db/`** — `models.py` (geoalchemy2, pgvector, and JSONB types), `session.py`, `search.py` (the Tier-3 replacement query builder: FTS + trgm + facets + vector hybrid — the deliberate home for query construction so it never accretes inside CRUD code), and `repositories/` split per aggregate (properties, listings, locations, market_stats, chat).
-- **`src/etl/`** — `consumer.py` (in-process queue consumer), `pipeline.py` (stage orchestration), `normalizer.py`, `arabic.py`, `extractor.py` (Groq batched extraction), `embedder.py`, `deduplicator.py`.
-- **`src/services/`** — thin provider clients (`mq`, `storage`, `redis`, `sr` for Jev, `llm`): the seams that make any provider change an adapter swap, not a rewrite.
-- **`src/main.py`** — app factory + lifespan: starts the in-process MQ consumer.
-- **`tests/unit` · `tests/integration`** — pytest suites; integration tests run against real service containers.
-- **`web/`** — reserved for the Next.js frontend (Vercel); outside this document's scope.
+- **`alembic/`** — migrations: `0001` extensions (`postgis`, `vector`, `pg_trgm`, `unaccent`), `0002` core tables, `0003` chat tables, `0004` `market_stats` + HNSW index, `0005` schema pivot (re-seed, never in-place), `0006` agent core tables. Geometry columns use geoalchemy2-aware migrations.
+- **`scrappers/`** — a real Scrapy project (`scrapy.cfg` + `rea/` package): `settings/items/pipelines/middlewares` plus the `nawy` and `property_finder` spiders. A development artifact kept for dataset regeneration; CI keeps it import-clean.
+- **`src/agent/`** — LangGraph `graph.py` and `state.py` (history, intent, criteria, artifacts, `awaiting_criteria`), `intent.py` (the Jev client), `guardrails.py` (injection defense, plus the optional prompt-guard classifier), `prompts.py`; `llm/` (failover pool, key rings, quotas, routing, telemetry, SR client); the nine tools under `tools/`.
+- **`src/api/`** — FastAPI routers; `schemas.py` owns the response envelope; `internal.py` holds the shared-secret endpoints for GitHub Actions; `usage.py` mounts the usage dashboard.
+- **`src/core/`** — config, exceptions, logging, per-IP rate limiting, security (shared secret, CORS, HMAC identity).
+- **`src/db/`** — `models.py` (geoalchemy2, pgvector, JSONB types), `session.py`, `search.py` (the Tier-3 replacement query builder: FTS + trgm + facets + vector hybrid), and `repositories/` split per aggregate (properties, locations, market_stats, chat).
+- **`src/etl/`** — `pipeline.py` (stage orchestration, per-stage checkpoints), `normalizer.py`, `arabic.py`, `extractor.py` (Groq batched extraction), `embedder.py`, `deduplicator.py`. The in-process queue consumer (`consumer.py`) is deferred with the pivot — `mq_client.py` stays for a future local re-crawl.
+- **`src/services/`** — thin provider clients (`mq`, `storage`, `redis`, `llm`, `llm_status`, `rate_limit`): the seams that make any provider change an adapter swap, not a rewrite.
+- **`src/main.py`** — app factory + lifespan.
+- **`tests/unit` · `tests/integration`** — pytest suites; integration tests run the agent pipeline against the real Gemini API when `GEMINI_API_KEY` is present, and skip with an explicit reason otherwise.
+- **`aqariq-web/`** — the React SPA frontend (Vite, Tailwind v4, Leaflet, Chart.js): landing, map-first browse, and the SSE chat surface; `scripts/mock_backend.py` mocks the entire API for UI work with zero infrastructure.
 
-CI and the scheduled scrape, queue-drain, and keepalive workflows live in `.github/workflows/` (GitHub's conventional location, omitted from this tree).
+CI lives in `.github/workflows/ci.yml` (lint, typecheck, the test matrix, a scrapers syntax gate, and the live-verify tier — see `.github/workflows/ci.yml` header comments for the demo-mode design notes).
 
 ---
 

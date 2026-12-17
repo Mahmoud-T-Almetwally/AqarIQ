@@ -61,10 +61,14 @@ above (e.g. `VITE_API_BASE_URL=https://your-api.onrender.com`, or edit
 
 A stdlib-only mock of the whole API surface (read endpoints + SSE chat
 protocol) lives at `scripts/mock_backend.py`. Run it on port 8000 and the
-frontend works with no database:
+frontend works with no database, no LLM keys, no Redis — the chat is
+keyword-scripted (property search, trend chart, comparison charts, report
+questionnaire) and every listing image is a generated SVG placeholder:
 
 ```bash
 python3 scripts/mock_backend.py   # → http://127.0.0.1:8000
+# with real photos instead of SVG placeholders:
+python3 scripts/mock_backend.py --images /path/to/photos
 ```
 
 ---
@@ -72,6 +76,9 @@ python3 scripts/mock_backend.py   # → http://127.0.0.1:8000
 ## Project layout
 
 ```text
+scripts/
+└── mock_backend.py      # stdlib-only mock of the entire API surface (above)
+
 src/
 ├── api/
 │   ├── client.ts        # typed fetch client + query builder (X-Device-ID identity)
