@@ -255,7 +255,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             allow_credentials=True,
             allow_methods=["GET", "POST", "OPTIONS"],
             allow_headers=["Content-Type", "Authorization", "X-Request-ID",
-                           "X-Internal-Secret"],
+                            "X-Internal-Secret", "X-Device-ID"],
             expose_headers=["X-Request-ID"],
             max_age=600,
         )
